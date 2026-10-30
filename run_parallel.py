@@ -352,11 +352,14 @@ class AsyncTaskScheduler:
         
         try:
             result = await run_command_async(command, log_file, timeout_seconds=timeout, scheduler=self)
+            from scripts.n_run import has_terminal_result
+            if not result['success'] and not has_terminal_result(Path(dump_path) / tasks_folder / task_name):
+                raise RuntimeError(f"Task process exited with code: {result['returncode']}")
             
             self.completed_tasks += 1
             elapsed = (datetime.now() - task_start).total_seconds()
             
-            print(f"\n🔚 [{datetime.now().strftime('%H:%M:%S')}] SUCCESS: {task_dir_arg}")
+            print(f"\n🔚 [{datetime.now().strftime('%H:%M:%S')}] COMPLETED: {task_dir_arg}")
             print(f"   ⏱️ Time: {elapsed:.1f}s | Progress: {self.completed_tasks}/{self.total_tasks}")
             
             eval_res_file = os.path.join(dump_path, tasks_folder, task_name, "eval_res.json")
@@ -423,7 +426,7 @@ class AsyncTaskScheduler:
             self.failed_tasks += 1
             elapsed = (datetime.now() - task_start).total_seconds()
 
-            print(traceback.print_exc())
+            traceback.print_exc()
             print(f"\n❌ [{datetime.now().strftime('%H:%M:%S')}] FAILED: {task_dir_arg}")
             print(f"   💥 Error: {str(e)[:100]}...")
             print(f"   ⏱️ Time: {elapsed:.1f}s | Progress: {self.completed_tasks + self.failed_tasks}/{self.total_tasks}")
@@ -940,6 +943,14 @@ async def async_cleanup_processes():
     print("  ✅ All processes cleaned up")
 
 async def cleanup_single_process(process):
+    cleanup = getattr(process, '_toolathlon_cleanup_task', None)
+    if cleanup is None:
+        cleanup = asyncio.create_task(_cleanup_process_group(process))
+        process._toolathlon_cleanup_task = cleanup
+    await asyncio.shield(cleanup)
+
+
+async def _cleanup_process_group(process):
     """Cleanup a single process and its process group."""
     try:
         if process.returncode is None:

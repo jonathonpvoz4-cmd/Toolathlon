@@ -28,7 +28,8 @@ def terminate(process):
         process.wait()
         return
     try:
-        process.wait(timeout=10)
+        process.wait(timeout=60)
+        return
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -52,7 +53,13 @@ def stop_task_containers(root, run_id):
         return result.stdout.split()
     selected = command('ps', '-q', '--filter', 'label=toolathlon.hub-run='+run_id)
     if selected:
-        command('stop', '--time', '10', *selected)
+        # The scheduler may remove the same containers concurrently. A failed
+        # stop is not evidence of a live container; verify the postcondition.
+        try:
+            subprocess.run([runtime, 'stop', '--time', '10', *selected],
+                           capture_output=True, text=True, timeout=45)
+        except subprocess.TimeoutExpired:
+            pass
     if command('ps', '-q', '--filter', 'label=toolathlon.hub-run='+run_id):
         raise CredentialError('Task containers are still running', code='cleanup_failed')
 

@@ -2,10 +2,12 @@ import hashlib
 import importlib.util
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -321,6 +323,38 @@ def test_run_container_cleanup_is_scoped_and_refuses_release_on_failure(tmp_path
         module.stop_task_containers(tmp_path, 'run-a')
     assert caught.value.code == 'cleanup_failed'
     assert 'private-runtime-diagnostic' not in str(caught.value)
+
+
+@pytest.mark.parametrize('remaining', ['', 'abc123\n'])
+@pytest.mark.parametrize('timed_out', [False, True])
+def test_cleanup_rechecks_live_containers_after_concurrent_removal(tmp_path, monkeypatch, remaining, timed_out):
+    spec = importlib.util.spec_from_file_location('cleanup_race', Path(__file__).parents[1]/'scripts/mcphub/run_with_workspace.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    (tmp_path/'configs').mkdir()
+    (tmp_path/'configs/.hub-container-runtime').write_text('docker\n')
+    reads = iter(['abc123\n', remaining])
+    def run(args, **kwargs):
+        if args[1] == 'stop':
+            if timed_out:
+                raise subprocess.TimeoutExpired(args, 45)
+            return subprocess.CompletedProcess(args, 1, '', 'No such container: abc123')
+        return subprocess.CompletedProcess(args, 0, next(reads), '')
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    if remaining:
+        with pytest.raises(CredentialError, match='still running'):
+            module.stop_task_containers(tmp_path, 'run-a')
+    else:
+        module.stop_task_containers(tmp_path, 'run-a')
+
+
+def test_workspace_termination_does_not_kill_a_gracefully_stopped_group(monkeypatch):
+    spec = importlib.util.spec_from_file_location('workspace_stop', Path(__file__).parents[1]/'scripts/mcphub/run_with_workspace.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    calls = []
+    monkeypatch.setattr(module.os, 'killpg', lambda pid, sig: calls.append(sig))
+    process = SimpleNamespace(pid=123, wait=lambda **kwargs: 143)
+    module.terminate(process)
+    assert calls == [signal.SIGTERM]
 
 
 def test_workspace_occupied_error_is_specific_and_does_not_print_server_body(monkeypatch):
