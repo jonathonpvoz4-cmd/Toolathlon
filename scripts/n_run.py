@@ -136,7 +136,18 @@ def select_tasks(task_list=None):
     return selected
 
 
+def task_config_path(config):
+    root = Path(REPO_ROOT).resolve()
+    source = Path(config)
+    if not source.is_absolute():
+        source = root / source
+    # The repository is copied to /workspace in each task container; the
+    # enclosing evaluation's private workspace path is not mounted there.
+    return source.resolve().relative_to(root)
+
+
 async def execute_repetitions(tasks, repetitions, model, output, config, scheduler):
+    task_config = task_config_path(config)
     pending = {task: [index for index in range(1, repetitions + 1)
                       if not has_terminal_result(output / f'run{index}' / 'finalpool' / task)]
                for task in tasks}
@@ -154,9 +165,13 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
             print(f'[Repeat {index}/{repetitions}] {task}', flush=True)
             await scheduler.run_single_task(
                 'finalpool/' + task, 'full', model, 'unified', '200',
-                timeout=36000, eval_config=str(config), dump_path=str(destination),
+                timeout=36000, eval_config=str(task_config), dump_path=str(destination),
                 runner='containerized',
             )
+            if not has_terminal_result(destination / 'finalpool' / task):
+                print(f'[Repeat {index}/{repetitions}] {task}: incomplete; '
+                      'remaining repetitions deferred until resume.', flush=True)
+                return
 
     await asyncio.gather(*(chain(task) for task in tasks))
 
@@ -305,6 +320,10 @@ def main() -> int:
         config = Path(REPO_ROOT) / config
     if not config.is_file():
         parser.error('Evaluation config does not exist')
+    try:
+        task_config_path(config)
+    except ValueError:
+        parser.error('Evaluation config must be inside the Toolathlon repository')
     task_list = Path(args.task_list) if args.task_list else None
     if task_list and not task_list.is_absolute():
         task_list = Path(REPO_ROOT) / task_list

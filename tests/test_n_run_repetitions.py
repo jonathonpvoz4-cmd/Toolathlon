@@ -9,6 +9,8 @@ import time
 from types import SimpleNamespace
 from typing import List, Optional
 import sys
+import traceback
+from datetime import datetime
 
 import pytest
 
@@ -27,7 +29,9 @@ def scheduler_class():
     node = next(node for node in ast.parse((ROOT / 'run_parallel.py').read_text()).body
                 if isinstance(node, ast.ClassDef) and node.name == 'AsyncTaskScheduler')
     namespace = dict(asyncio=asyncio, Optional=Optional, List=List, time=time, os=os,
-                     TaskResult=SimpleNamespace, active_processes=set())
+                     TaskResult=SimpleNamespace, active_processes=set(),
+                     datetime=datetime, traceback=traceback, Path=Path,
+                     read_json=lambda path: json.loads(Path(path).read_text()))
     exec(compile(ast.Module(body=[node], type_ignores=[]), '<native scheduler>', 'exec'), namespace)
     return namespace['AsyncTaskScheduler']
 
@@ -178,3 +182,77 @@ def test_native_entry_deploys_once_and_defaults_to_three_repetitions(tmp_path, m
     assert 'global_preparation/deploy_containers.sh' in commands[1]
     assert len(calls) == 1 and calls[0][2] == 3
     assert calls[0][3] == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('absolute', [False, True])
+async def test_repetitions_pass_config_under_task_workspace(tmp_path, monkeypatch, absolute):
+    module = driver()
+    snapshot = tmp_path / 'private/account-a'
+    relative = Path('scripts/platform-model.json')
+    config = snapshot / relative
+    config.parent.mkdir(parents=True)
+    config.write_text('{"agent":{"model":{"short_name":"test-model"}}}')
+    task_workspace = tmp_path / 'task-container/workspace'
+    (task_workspace / relative).parent.mkdir(parents=True)
+    (task_workspace / relative).write_bytes(config.read_bytes())
+    monkeypatch.setattr(module, 'REPO_ROOT', str(snapshot))
+    calls = []
+
+    async def execute(task, *args, **kwargs):
+        received = Path(kwargs['eval_config'])
+        assert not received.is_absolute()
+        assert json.loads((task_workspace / received).read_text()) == json.loads(config.read_text())
+        calls.append(Path(kwargs['dump_path']).name)
+        result(Path(kwargs['dump_path']) / task)
+
+    scheduler = scheduler_class()(None, 1)
+    monkeypatch.setattr(scheduler, '_execute_task', execute)
+    await module.execute_repetitions(['task'], 3, 'model', tmp_path / 'out',
+                                     config if absolute else relative, scheduler)
+    assert calls == ['run1', 'run2', 'run3']
+
+
+@pytest.mark.asyncio
+async def test_failed_preprocess_is_reported_failed_and_does_not_advance_repetitions(tmp_path, monkeypatch, capsys):
+    module = driver()
+    scheduler = scheduler_class()(None, 1)
+    commands = []
+
+    async def failed(command, log_file, **kwargs):
+        commands.append(command)
+        return {'success': False, 'returncode': 1, 'log_file': log_file}
+
+    monkeypatch.setitem(scheduler._execute_task.__globals__, 'run_command_async', failed)
+    await module.execute_repetitions(['task'], 3, 'model', tmp_path, Path('config.json'), scheduler)
+    printed = capsys.readouterr().out
+    assert 'FAILED: finalpool/task' in printed
+    assert 'Task process exited with code: 1' in printed
+    assert 'SUCCESS:' not in printed
+    assert '[Repeat 2/3]' not in printed
+    assert len(commands) == 1
+    assert scheduler.failed_tasks == 1
+    assert scheduler.completed_tasks == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('passed,state,messages', [
+    (False, 'done', None), (None, 'fail', [{'role': 'user', 'content': 'task'}]),
+])
+async def test_scored_model_failure_still_runs_all_repetitions(tmp_path, monkeypatch, capsys, passed, state, messages):
+    module = driver()
+    scheduler = scheduler_class()(None, 1)
+    calls = []
+
+    async def failed_model(command, log_file, **kwargs):
+        calls.append(command)
+        result(Path(log_file).parent, passed, state, messages)
+        return {'success': False, 'returncode': 1, 'log_file': log_file}
+
+    monkeypatch.setitem(scheduler._execute_task.__globals__, 'run_command_async', failed_model)
+    await module.execute_repetitions(['task'], 3, 'model', tmp_path, Path('config.json'), scheduler)
+    assert len(calls) == 3
+    assert scheduler.failed_tasks == 0
+    assert 'FAILED:' not in capsys.readouterr().out
+    assert all(module.has_terminal_result(tmp_path / f'run{index}/finalpool/task')
+               for index in range(1, 4))

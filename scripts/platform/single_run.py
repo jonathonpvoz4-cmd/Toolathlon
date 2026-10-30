@@ -5,33 +5,43 @@ import argparse
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.n_run import has_terminal_result, select_tasks
+from scripts.mcphub.run_with_workspace import terminate
 
 
 def run_step(args: list[str], log: Path, env: dict[str, str]) -> int:
     print(f'Running {args[1]}', flush=True)
     with log.open('w') as output:
         process = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True)
+                                   stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        stopping = None
+        def request_stop(signum, _frame):
+            nonlocal stopping
+            if stopping is None:
+                stopping = signum
+                try:
+                    os.killpg(process.pid, signum)
+                except ProcessLookupError:
+                    pass
+        previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
             for line in process.stdout:
                 print(line, end='', flush=True)
                 output.write(line)
                 output.flush()
-            return process.wait()
+            code = process.wait()
+            return 128 + stopping if stopping is not None else code
         finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
             if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                terminate(process)
 
 
 def run_single(model: str, output: Path, workers: int, config: Path, repetitions: int = 1, task_list: Path | None = None) -> int:
