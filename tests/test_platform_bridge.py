@@ -105,6 +105,45 @@ def test_task_loopback_proxy_preserves_bytes():
     asyncio.run(run())
 
 
+def test_repeated_bridge_readiness_checks_do_not_connect_to_mail_service():
+    module = bridge_module()
+
+    async def run():
+        connections = []
+
+        async def smtp(reader, writer):
+            connections.append(True)
+            writer.close()
+            await writer.wait_closed()
+
+        service = await asyncio.start_server(smtp, '127.0.0.2', 0)
+        port = service.sockets[0].getsockname()[1]
+        proxy = asyncio.create_task(module.forward([port], destination='127.0.0.2'))
+        try:
+            await asyncio.to_thread(module.wait_for_listeners, [port], timeout=1)
+            for _ in range(108):
+                module.wait_for_listeners([port], timeout=1)
+            await asyncio.sleep(.05)
+            assert not connections
+        finally:
+            proxy.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await proxy
+            service.close()
+            await service.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_bridge_readiness_rejects_a_port_without_a_listener():
+    import socket
+    module = bridge_module()
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        with pytest.raises(RuntimeError, match='bridge did not start'):
+            module.wait_for_listeners([reserved.getsockname()[1]], timeout=0)
+
+
 @pytest.mark.asyncio
 async def test_mysql_diagnostics_keep_first_failure_and_exclude_pod_credentials(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location('mysql_diagnostics', Path(__file__).resolve().parents[1] / 'scripts/platform/run.py')

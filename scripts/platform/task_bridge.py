@@ -6,10 +6,28 @@ import asyncio
 import contextlib
 from pathlib import Path
 import re
-import socket
 import time
 import subprocess
 import json
+
+
+def wait_for_listeners(ports: list[int], timeout=20):
+    # Check the local forwarders without opening upstream SMTP connections.
+    # Connect-and-close probes are counted as invalid clients by Poste.
+    pending = set(ports)
+    deadline = time.monotonic() + timeout
+    while pending:
+        listening = set()
+        for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+            fields = line.split()
+            address, port = fields[1].split(':')
+            if fields[3] == '0A' and address in {'0100007F', '00000000'}:
+                listening.add(int(port, 16))
+        pending -= listening
+        if pending:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'Task service bridge did not start: {sorted(pending)}')
+            time.sleep(.1)
 
 
 def service_ports(root: Path) -> list[int]:
@@ -83,16 +101,7 @@ def main():
                             bind=gateway, destination='127.0.0.1', allow_busy=True))
     elif args.wait is not None:
         ports = [int(p) for p in args.wait.split(',') if p]
-        deadline = time.monotonic() + 20
-        for port in ports:
-            while True:
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=1):
-                        break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError('Task service bridge did not start')
-                    time.sleep(.1)
+        wait_for_listeners(ports)
 
 
 if __name__ == '__main__':
