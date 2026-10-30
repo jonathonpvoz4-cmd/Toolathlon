@@ -78,6 +78,28 @@ def test_generated_config_preserves_resource_fields_and_uses_selected_account(tm
     assert (tmp_path/'configs/hub-account-values.json').stat().st_mode & 0o777 == 0o600
 
 
+def test_task_templates_materialize_privately_and_read_current_resources(tmp_path):
+    task = tmp_path/'tasks/finalpool/sample'
+    task.mkdir(parents=True)
+    resource = task/'folder_id.txt'
+    resource.write_text('old-resource')
+    template = task/'token_key_session_example.py'
+    template.write_text('from pathlib import Path\nall_token_key_session = {"folder_id": Path(__file__).with_name("folder_id.txt").read_text()}\n')
+    materialize(tmp_path, {'values': {}, 'files': {}})
+    generated = task/'token_key_session.py'
+    assert generated.read_text() == template.read_text()
+    assert generated.stat().st_mode & 0o777 == 0o600
+    # Resource IDs are read at task load time, not frozen when the image builds.
+    resource.write_text('current-run-resource')
+    result = subprocess.check_output([sys.executable, '-c',
+        'import runpy; print(runpy.run_path("tasks/finalpool/sample/token_key_session.py")["all_token_key_session"]["folder_id"])'], cwd=tmp_path, text=True)
+    assert result.strip() == 'current-run-resource'
+    generated.write_text('updated by preprocessing\n')
+    materialize(tmp_path, {'values': {}, 'files': {}})
+    assert generated.read_text() == 'updated by preprocessing\n'
+    assert 'updated by preprocessing' not in template.read_text()
+
+
 def test_oauth_sync_compares_previous_hash_and_skips_partial_writes(tmp_path):
     old = '{"refresh_token":"old"}'
     materialize(tmp_path, {'values': {}, 'files': {'configs/google_credentials.json': old}})

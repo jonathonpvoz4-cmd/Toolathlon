@@ -143,6 +143,9 @@ def test_checked_reset_only_exposes_new_page_after_validation(tmp_path, monkeypa
         return SimpleNamespace(communicate=AsyncMock(return_value=(b'', b'')), returncode=1 if mode == 'copy-fails' else 0)
     monkeypatch.setattr(reset.asyncio, 'create_subprocess_exec', spawn)
     monkeypatch.setattr(reset.requests, 'get', lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: {'parent': {'page_id': SOURCE if mode == 'wrong-parent' else TARGET}}))
+    async def settle(identifier, parent, title, token):
+        reset.verify_new_page(identifier, parent, title, token)
+    monkeypatch.setattr(reset, 'settle_new_page_title', settle)
     call = reset.reset_task_page(SOURCE, TARGET, 'Task', 'source-key', 'eval-key', output)
     if mode == 'success':
         asyncio.run(call)
@@ -153,6 +156,48 @@ def test_checked_reset_only_exposes_new_page_after_validation(tmp_path, monkeypa
         assert not output.exists()
     if mode == 'delete-fails':
         assert calls == []
+
+
+def test_copy_rename_reverting_is_repaired_before_reset_completes(monkeypatch):
+    clock = [0]
+    names = iter(['Task', 'Task (1)', 'Task (1)', 'Task', 'Task', 'Task', 'Task', 'Task', 'Task'])
+    def retrieve(*args, **kwargs):
+        name = next(names)
+        return SimpleNamespace(status_code=200, json=lambda: {
+            'parent': {'page_id': TARGET},
+            'properties': {'title': {'type': 'title', 'title': [{'plain_text': name}]}},
+        })
+    async def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(reset.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(reset.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(reset.requests, 'get', retrieve)
+    rename = Mock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(reset.requests, 'patch', rename)
+    verify = Mock()
+    monkeypatch.setattr(reset, 'verify_new_page', verify)
+    asyncio.run(reset.settle_new_page_title(NEW, TARGET, 'Task', 'eval-key'))
+    assert rename.call_count == 2
+    assert clock[0] >= 16
+    verify.assert_called_once_with(NEW, TARGET, 'Task', 'eval-key')
+
+
+def test_copy_that_keeps_reverting_cannot_start_agent(monkeypatch):
+    clock = [0]
+    async def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(reset.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(reset.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(reset.requests, 'get', lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: {
+        'parent': {'page_id': TARGET},
+        'properties': {'title': {'type': 'title', 'title': [{'plain_text': 'Task (1)'}]}},
+    }))
+    monkeypatch.setattr(reset.requests, 'patch', Mock(return_value=SimpleNamespace(status_code=200)))
+    verify = Mock()
+    monkeypatch.setattr(reset, 'verify_new_page', verify)
+    with pytest.raises(remove.NotionResetError, match='did not stabilize'):
+        asyncio.run(reset.settle_new_page_title(NEW, TARGET, 'Task', 'eval-key'))
+    verify.assert_not_called()
 
 
 @pytest.mark.parametrize('auth_exit', [0, 1])

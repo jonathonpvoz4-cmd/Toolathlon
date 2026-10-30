@@ -143,6 +143,12 @@ class TaskBridge:
                     if ':' in host:
                         host = '[' + host + ']'
                     self.root = f'http://{host}:{runner.addresses[0][1]}'
+                    gateway = os.getenv('TOOLATHLON_CALLBACK_BASE_URL', '').rstrip('/')
+                    if gateway:
+                        parsed = urlsplit(gateway)
+                        if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password:
+                            raise ValueError('Invalid platform callback URL')
+                        self.root = f'{gateway}/callbacks/{socket.gethostname()}/{runner.addresses[0][1]}'
                     self.runner = runner
                 except BaseException:
                     await runner.cleanup()

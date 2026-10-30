@@ -54,7 +54,7 @@ python3 scripts/mcphub/run_with_workspace.py -- python3 scripts/n_run.py --N 1 -
 
 网络要求：两个运行脚本保留原 `--network host`。Hub 必须能访问任务机器自动选择的随机回调端口；跨机器部署时可用 `MCPHUB_CALLBACK_HOST` 指定可达的 LAN 地址，并配置相应的内网访问规则。每个任务使用独立端口与 token，不通过公共 Serper 地址回调。
 
-`n_run.py` 每轮先验证 Notion 授权能刷新并确认回存 Hub，再执行原应用部署与并行测评；每题原有数据重置仍在 preprocess 中执行。缺少或明确失效的授权才重新登录，网络错误保留授权并停止启动。单题脚本不会替你执行全部部署或整轮授权预检。适配已让 n_run 自己调用 sudo 时保留 Hub/Serper 变量名，密钥值不进入命令日志。若手动在 shell 前加 sudo，也须显式保留相应路由变量，否则 sudo 会清空它们、回到 direct。
+`n_run.py` 启动时验证 Notion 授权能刷新并确认回存 Hub，部署一次原应用；随后共用一个账号租约、一个总并发池执行 N 次评测。同题依次执行，每次仍在 preprocess 中重置题目数据，不同题可交错推进。缺少或明确失效的授权才重新登录，网络错误保留授权并停止启动。单题脚本不会替你执行全部部署或整轮授权预检。适配已让 n_run 自己调用 sudo 时保留 Hub/Serper 变量名，密钥值不进入命令日志。若手动在 shell 前加 sudo，也须显式保留相应路由变量，否则 sudo 会清空它们、回到 direct。
 
 空间服务已拆分：公共 Serper 留在 Hub；8 个常驻包上传到 `toolathlon` 空间后由 `mcphub-v2-toolathlon` 执行；Atlas 常驻 MCP 由 `mcphub-v2-atlas` 执行。Hub 仍是唯一客户端入口，并集中管理 key、目标权限、工具限速和日志。按任务连接仍返回原任务容器，K8s/Canvas 等原部署流程不变。MCPB 不需要因本次拆容器重新打包。
 

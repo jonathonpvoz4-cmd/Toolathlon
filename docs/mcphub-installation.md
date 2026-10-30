@@ -138,7 +138,7 @@ Hub 默认 JSON 请求体上限仍存在（1 MiB，可在路由配置修改）�
 
 网络要求：两个运行脚本保留原 `--network host`。Hub 必须能访问任务机器自动选择的随机回调端口；跨机器部署时可用 `MCPHUB_CALLBACK_HOST` 指定可达的 LAN 地址，并配置相应的内网访问规则。每个任务使用独立端口与 token，不通过公共 Serper 地址回调。
 
-`n_run.py` 每轮仍会自动执行应用部署、Notion 官方 OAuth 强刷和并行评测，接 Hub 没有取消这些步骤；单题脚本不会替你执行全部部署。适配已让 n_run 自己调用 sudo 时保留 Hub/Serper 变量名，密钥值不进入命令日志。若手动在 shell 前加 sudo，也须显式保留相应路由变量，否则 sudo 会清空它们、回到 direct。
+`n_run.py` 启动时执行一次 Notion 授权检查和应用部署，共用一个账号租约和总并发池执行 N 次评测。同题依次执行，每次仍运行原题目 preprocess；单题脚本不会替你执行全部部署。适配已让 n_run 自己调用 sudo 时保留 Hub/Serper 变量名，密钥值不进入命令日志。若手动在 shell 前加 sudo，也须显式保留相应路由变量，否则 sudo 会清空它们、回到 direct。
 
 ## 当前容器布局
 

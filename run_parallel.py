@@ -970,7 +970,7 @@ async def cleanup_single_process(process):
         except:
             pass
 
-async def main_with_signal_handling():
+async def main_with_signal_handling(evaluate=None):
     """Wait for cancellation cleanup instead of bypassing it with os._exit."""
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()
@@ -998,7 +998,7 @@ async def main_with_signal_handling():
     loop.add_signal_handler(signal.SIGINT, request_stop, 130)
     loop.add_signal_handler(signal.SIGTERM, request_stop, 143)
     try:
-        await main()
+        await (evaluate or main)()
     except asyncio.CancelledError:
         if not stopping:
             raise

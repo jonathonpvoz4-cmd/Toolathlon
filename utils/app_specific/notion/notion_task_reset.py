@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from utils.mcp.workspace_http import notion_requests as requests
 
 from utils.app_specific.notion.notion_remove_page import (
@@ -41,6 +42,41 @@ def verify_new_page(identifier, parent, title, token):
         raise NotionResetError('Expected exactly one newly copied task page')
 
 
+async def settle_new_page_title(identifier, parent, title, token):
+    """The hosted MCP copy can overwrite a successful rename while it finishes."""
+    deadline = time.monotonic() + 60
+    stable_since = None
+    while time.monotonic() < deadline:
+        response = requests.get('https://api.notion.com/v1/pages/' + identifier,
+                                headers=headers(token), timeout=30)
+        if response.status_code != 200:
+            raise NotionResetError(f'New task page is inaccessible (HTTP {response.status_code})')
+        page = response.json()
+        if (page.get('archived') or page.get('in_trash') or
+                page_id((page.get('parent') or {}).get('page_id', '')) != parent):
+            raise NotionResetError('New task page is not active under the evaluation parent')
+        current = ''.join(item.get('plain_text', item.get('text', {}).get('content', ''))
+                          for prop in page.get('properties', {}).values()
+                          if prop.get('type') == 'title' for item in prop.get('title', []))
+        if current == title:
+            if stable_since is None:
+                stable_since = time.monotonic()
+            if time.monotonic() - stable_since >= 10:
+                verify_new_page(identifier, parent, title, token)
+                return
+        else:
+            stable_since = None
+            if not re.fullmatch(re.escape(title) + r' \(\d+\)', current):
+                raise NotionResetError('New task page has an unexpected title; reset stopped')
+            renamed = requests.patch('https://api.notion.com/v1/pages/' + identifier,
+                                     headers=headers(token), timeout=30,
+                                     json={'properties': {'title': {'title': [{'text': {'content': title}}]}}})
+            if renamed.status_code != 200:
+                raise NotionResetError(f'Unable to rename new task page (HTTP {renamed.status_code})')
+        await asyncio.sleep(2)
+    raise NotionResetError('New task page title did not stabilize after copying')
+
+
 async def reset_task_page(source_url, target_url, title, source_key, evaluation_key, output_file):
     output = Path(output_file)
     output.unlink(missing_ok=True)
@@ -65,7 +101,7 @@ async def reset_task_page(source_url, target_url, title, source_key, evaluation_
         identifier = page_id(output.read_text().strip())
         if identifier in {source, target}:
             raise NotionResetError('Duplicator returned a parent page instead of a task page')
-        verify_new_page(identifier, target, title, evaluation_key)
+        await settle_new_page_title(identifier, target, title, evaluation_key)
     except BaseException:
         output.unlink(missing_ok=True)
         if process.returncode is None:

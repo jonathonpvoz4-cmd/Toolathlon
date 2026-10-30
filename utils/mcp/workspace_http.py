@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import json
+import re
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -180,16 +181,24 @@ async def github_git(operation, full_name, local_dir):
     env['GIT_CONFIG_COUNT'] = str(index)
     env['GIT_TERMINAL_PROMPT'] = '0'
     command = ['git', 'clone', '--mirror', url, str(local_dir)] if operation == 'clone' else [
-        'git', '-C', str(local_dir), 'push', '--mirror', url]
+        'git', '-C', str(local_dir), 'push', '--prune', url,
+        '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*']
     process = await asyncio.create_subprocess_exec(*command, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        await process.communicate()
+        _, stderr = await process.communicate()
     except BaseException:
         if process.returncode is None:
             process.terminate()
             await process.wait()
         raise
     if process.returncode:
-        # Git diagnostics may include remotes; keep capabilities out of task logs.
-        raise RuntimeError(f'GitHub Git {operation} through Hub failed (exit {process.returncode})')
+        # GitHub-owned refs/pull/* cannot be pushed. Preserve useful protocol
+        # diagnostics, removing URLs and secrets before they enter task logs.
+        detail = (stderr or b'').decode(errors='replace')
+        for secret in (client.key, client.token, os.getenv('GITHUB_PERSONAL_ACCESS_TOKEN', '')):
+            if secret:
+                detail = detail.replace(secret, '[REDACTED]')
+        detail = re.sub(r'https?://[^\s\x27\"]+', '[remote]', detail)
+        detail = re.sub(r'(?i)(authorization:|x-mcphub-run-token:)\s*[^\r\n]+', r'\1 [REDACTED]', detail)
+        raise RuntimeError(f'GitHub Git {operation} through Hub failed (exit {process.returncode}): {detail[-3000:]}')

@@ -58,7 +58,11 @@ if [[ ! "$task_dir_arg" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || \
     exit 1
 fi
 
-export MCPHUB_TASK_ID="$task_dir_arg"
+task_instance_id="$taskname"
+if [ "${TOOLATHLON_REPETITIONS:-1}" -gt 1 ]; then
+    task_instance_id="${taskname}__$(basename "$dump_path")"
+fi
+export MCPHUB_TASK_ID="$taskdomain/$task_instance_id"
 
 CONTAINER_TASK_PATH="/workspace/tasks/$task_dir_arg"
 
@@ -268,8 +272,11 @@ START_CONTAINER_ARGS=(
     "$CONTAINER_RUNTIME" "run"
     "-d"  # Run in background
     "--name" "$CONTAINER_NAME"
-    "--network" "host" # Use host network for Kind cluster access
+    "--network" "${TOOLATHLON_TASK_NETWORK:-host}"
 )
+if [ -n "${TOOLATHLON_TASK_NETWORK:-}" ]; then
+    START_CONTAINER_ARGS+=("--add-host" "toolathlon-job:host-gateway")
+fi
 
 # Associate only this run's task containers with its account cleanup.
 if [ "${TOOLATHLON_HUB_SNAPSHOT:-0}" = "1" ] && [ -n "${MCPHUB_RUN_ID:-}" ]; then
@@ -289,6 +296,10 @@ for hub_env in MCP_TOOL_TRANSPORT MCPHUB_URL MCPHUB_TOKEN MCPHUB_CATALOG MCPHUB_
         START_CONTAINER_ARGS+=("--env" "$hub_env")
     fi
 done
+for platform_env in TOOLATHLON_CALLBACK_BASE_URL TOOLATHLON_REAL_BASE_URL TOOLATHLON_REAL_API_KEY TOOLATHLON_PLATFORM_RUN_ID; do
+    if [[ -v "$platform_env" ]]; then START_CONTAINER_ARGS+=("--env" "$platform_env"); fi
+done
+START_CONTAINER_ARGS+=("--env" "TOOLATHLON_PLATFORM_TASK_ID=$task_instance_id")
 
 # Add socket mount based on container runtime
 if [ "$CONTAINER_RUNTIME" = "podman" ]; then
@@ -623,6 +634,22 @@ discard_container_bundle() {
 
 if [ "$runmode" != "quickstart" ] && [ "$parent_captures_run_log" != "1" ]; then
     : > "$run_log_path"
+fi
+
+if [ -n "${TOOLATHLON_TASK_NETWORK:-}" ]; then
+    # Local service addresses remain unchanged inside the task. Only these
+    # explicit service ports are bridged to the enclosing evaluation container.
+    bridge_ports=$(uv run python scripts/platform/task_bridge.py --ports)
+    $CONTAINER_RUNTIME exec "$CONTAINER_NAME" \
+        /workspace/.venv/bin/python /workspace/scripts/platform/kind_bridge.py --install
+    uv run python scripts/platform/task_bridge.py --job-bind "$bridge_ports" \
+        >> "$CONTAINER_LOG_DIR/job-bridge.log" 2>&1 &
+    $CONTAINER_RUNTIME exec -d "$CONTAINER_NAME" \
+        /workspace/.venv/bin/python /workspace/scripts/platform/task_bridge.py \
+        --forward "$bridge_ports"
+    $CONTAINER_RUNTIME exec "$CONTAINER_NAME" \
+        /workspace/.venv/bin/python /workspace/scripts/platform/task_bridge.py \
+        --wait "$bridge_ports"
 fi
 
 if [ "$containerized_mode" = "legacy" ]; then

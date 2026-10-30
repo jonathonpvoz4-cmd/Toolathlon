@@ -154,13 +154,23 @@ python scripts/n_run.py \
 
 参数说明：
 
-- `N`: 跑几轮评测
+- `N`: 每题执行次数。只部署一次，共用一个总并发池；同题依次执行，不同题可交错推进。每次仍执行题目自己的 preprocess、评分和清理。
 - `model_name`: 用于测试的模型名称
 - `result_output_path`: 存放推理结果的路径
 - `max_workers`: 并发数，同时推理多少个任务
 - `base-url`: 模型API的url
 - `api-key`: 模型API的key
 - `config-file`: 模型的推理配置文件，内容可参考：`scripts/temp_configs/pangu_92B.json` 提供的路径必须是相对路径，必须存放于Toolathlon路径里。比如我要使用`scripts/temp_configs/pangu_92B.json`这个配置文件，就提供`scripts/temp_configs/pangu_92B.json`这个相对路径就行
+
+多次评测的结果分别保存在 `<result_output_path>/<model_name>/run1/`、`run2/` 等目录，`repeat_summary.json` 记录各次通过率与算术平均。已有模型终态结果保留；环境初始化失败及中断的题次会在再次执行时补跑。Hub 模式只在最外层申请一次账号：
+
+```bash
+python3 scripts/mcphub/run_with_workspace.py -- python3 scripts/n_run.py \
+  --N 3 --model_name MODEL --result_output_path /absolute/results --max_workers 32 \
+  --config-file scripts/formal_run_v0.json
+```
+
+可通过 `--task-list task_files/github_dependent_8.txt`（或 `TASK_LIST` 环境变量）指定题名清单，每行一个题名，空行和 `#` 注释忽略。名单在部署前校验；输出分母按所选题目数计算。原生批量脚本的 `TASK_LIST` 和 `run_parallel.py --task_list` 仍可使用。
 
 ## 推理结果
 推理完成后的结果文件夹会存放在`result_output_path`里面，根据跑多少轮，会存放多少个文件夹，以run1, run2, ..., runN命名。

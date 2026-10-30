@@ -118,7 +118,8 @@ def main():
                 except Exception: pass
                 return
     try:
-        client.start()
+        if not (client.id and client.token):
+            client.start()
         acquired = True
         credentials = client.credentials()
         snapshot(ROOT, run_root)
@@ -131,6 +132,7 @@ def main():
         checkpoint_request = run_root/'configs/.hub-sync-request.json'
         checkpoint_ack = run_root/'configs/.hub-sync-ack.json'
         env = {**os.environ, 'TOOLATHLON_HUB_CHECKPOINT_FILE': str(checkpoint_request), 'MCP_TOOL_TRANSPORT': 'hub', 'MCPHUB_RUN_ID': client.id,
+               'MCPHUB_TARGET': client.workspace,
                'MCPHUB_RUN_TOKEN': client.token, 'TOOLATHLON_HUB_SNAPSHOT': '1',
                'TOOLATHLON_SKIP_GLOBAL_PRUNE': '1'}
         # Relative paths in source configs retain their original meaning in the snapshot.

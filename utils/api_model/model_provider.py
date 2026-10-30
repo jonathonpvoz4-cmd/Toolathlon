@@ -598,7 +598,7 @@ def _classify_stream_end(
 
 
 class TruncatedStreamError(Exception):
-    """The SSE stream ended without the provider ever signalling a clean stop.
+    """The SSE stream ended without the provider signalling a finish reason.
 
     Raised so the retry loop in `get_response` re-issues the request instead of
     handing back a half-finished turn. See `ChatCmplStreamHandlerWithReasoning`.
@@ -606,24 +606,10 @@ class TruncatedStreamError(Exception):
 
 
 class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
-    """`ChatCmplStreamHandler` that keeps `reasoning_content` instead of dropping it.
+    """Preserve streamed reasoning and reject streams missing a finish marker.
 
-    The upstream handler only accumulates `delta.content` and `delta.tool_calls`.
-    For reasoning models that stream their chain of thought on a separate delta
-    field this silently discards it, so every subsequent turn is sent back
-    without the model's own earlier thinking. The model then re-derives it from
-    scratch and, on this endpoint, degenerates into repeating itself until it
-    burns through `max_tokens`. The non-streaming path
-    (`ConverterWithExplicitReasoningContent.message_to_output_items`) already
-    preserves reasoning; this restores parity for the streaming path.
-
-    It additionally tracks how the stream ended. The upstream handler never looks
-    at `finish_reason`, so a stream that is severed mid-generation (connection
-    reset, gateway timeout, or a run that only ever emitted reasoning) still
-    yields a `response.completed` event indistinguishable from a real finish.
-    Downstream that became a *silent* task death: a turn with no text and no
-    tool call reads as "the model chose to stop", so the agent loop exits and
-    the task is recorded as `success` without having done the work.
+    Normal provider endings, including length/content_filter, retain the model's
+    output. Content quality does not determine whether a request is retried.
     """
 
     @classmethod
@@ -673,17 +659,9 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                                 text_tail = (text_tail + delta_content)[-_TEXT_TAIL_CHARS:]
                             if getattr(delta, "tool_calls", None):
                                 n_tool_call_chunks += 1
-                        # A provider that completes normally sends at least one
-                        # chunk carrying a non-null finish_reason. Only the clean
-                        # values in `_CLEAN_FINISH_REASONS` mean the turn ended on
-                        # purpose; `length` (max_tokens hit) and `content_filter`
-                        # are the provider cutting the turn short, and must not
-                        # count as a terminal stop — see the completed-event
-                        # handler below.
                         chunk_finish_reason = getattr(choices[0], "finish_reason", None)
                         if chunk_finish_reason:
-                            if str(chunk_finish_reason) in _CLEAN_FINISH_REASONS:
-                                saw_terminal_finish_reason = True
+                            saw_terminal_finish_reason = True
                             finish_reasons.append(str(chunk_finish_reason))
                 except Exception:
                     # Never let bookkeeping break the actual stream.
@@ -723,26 +701,8 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                         )
                     )
                 if not saw_terminal_finish_reason:
-                    # The stream never carried a clean finish_reason, so the turn
-                    # did not end on purpose. Two shapes reach here:
-                    #   - severed with nothing usable (record 15 in the proxy
-                    #     log: a single `role` chunk, no [DONE]) — the original
-                    #     case this guard was written for;
-                    #   - severed or `length`-truncated *with* text: the model
-                    #     was mid-monologue when the provider cut it, and the
-                    #     half-written text must not be mistaken for a deliberate
-                    #     stop. That second shape is bug 2 — `has_payload` is True
-                    #     for truncated text, so the payload check alone cannot
-                    #     catch it.
-                    # In both cases raising here makes `get_response` re-issue the
-                    # request instead of returning a half-finished turn that the
-                    # agent loop would read as "the model chose to stop", ending
-                    # the task silently with the work undone.
                     raise TruncatedStreamError(
-                        "stream ended without a clean finish_reason "
-                        f"(finish_reasons: {finish_reasons or 'NONE'}, "
-                        f"payload: {has_payload}, reasoning chars: "
-                        f"{sum(len(p) for p in reasoning_parts)})"
+                        "stream ended before a finish_reason"
                     )
                 try:
                     event = cls._attach_reasoning(event, "".join(reasoning_parts))
@@ -1101,7 +1061,20 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
                 base_params.pop('top_p')
 
             base_params.update(extra_request_params)
+
+        if base_params.get('stream') and not user_model_params:
+            base_params['stream_options'] = ChatCmplHelpers.get_stream_options_param(
+                self._get_client(), model_settings, stream=True,
+            )
         
+        if os.getenv('TOOLATHLON_PLATFORM_RUN_ID'):
+            base_params['extra_headers'] = {
+                **(base_params.get('extra_headers') or {}),
+                'X-Run-ID': os.environ['TOOLATHLON_PLATFORM_RUN_ID'],
+                'X-Task-ID': os.environ['TOOLATHLON_PLATFORM_TASK_ID'],
+                'X-Real-Base-URL': os.environ['TOOLATHLON_REAL_BASE_URL'],
+                'X-Real-API-Key': os.environ['TOOLATHLON_REAL_API_KEY'],
+            }
         ret = await self._get_client().chat.completions.create(**base_params)
 
         # Diagnostic only: `handle_stream` is a classmethod with no handle on the
