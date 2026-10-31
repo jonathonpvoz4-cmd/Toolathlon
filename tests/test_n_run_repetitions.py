@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import List, Optional
 import sys
 import traceback
+import shutil
 from datetime import datetime
 
 import pytest
@@ -31,7 +32,7 @@ def scheduler_class():
     namespace = dict(asyncio=asyncio, Optional=Optional, List=List, time=time, os=os,
                      TaskResult=SimpleNamespace, active_processes=set(),
                      datetime=datetime, traceback=traceback, Path=Path,
-                     read_json=lambda path: json.loads(Path(path).read_text()))
+                     read_json=lambda path: json.loads(Path(path).read_text()), shutil=shutil)
     exec(compile(ast.Module(body=[node], type_ignores=[]), '<native scheduler>', 'exec'), namespace)
     return namespace['AsyncTaskScheduler']
 

@@ -45,12 +45,12 @@ def run_step(args: list[str], log: Path, env: dict[str, str]) -> int:
                 terminate(process)
 
 
-def run_single(model: str, output: Path, workers: int, config: Path, repetitions: int = 1, task_list: Path | None = None) -> int:
+def run_single(model: str, output: Path, workers: int, config: Path, repetitions: int = 1, task_list: Path | None = None, max_steps: int = 200) -> int:
     if os.getenv('MCP_TOOL_TRANSPORT') != 'hub' or os.getenv('TOOLATHLON_HUB_SNAPSHOT') != '1':
         raise ValueError('Platform evaluation requires an acquired Hub workspace snapshot')
     if not os.getenv('TOOLATHLON_OPENAI_BASE_URL') or not os.getenv('TOOLATHLON_OPENAI_API_KEY'):
         raise ValueError('Platform model connection is not configured')
-    if workers < 1 or not 1 <= repetitions <= 10 or not model.strip() or not config.is_file():
+    if workers < 1 or max_steps < 1 or not 1 <= repetitions <= 10 or not model.strip() or not config.is_file():
         raise ValueError('Invalid model, concurrency or config file')
     label = re.sub(r'[^A-Za-z0-9_.-]+', '_', model).strip('.') or 'model'
     run_dir = output.resolve() / label / 'run1'
@@ -58,13 +58,14 @@ def run_single(model: str, output: Path, workers: int, config: Path, repetitions
     # Task containers receive this file under /workspace/scripts, rather than
     # the parent's private snapshot path.
     relative_config = config.resolve().relative_to(ROOT.resolve())
-    env = {**os.environ, 'CONFIG_FILE_ARG': relative_config.as_posix()}
+    env = {**os.environ, 'CONFIG_FILE_ARG': relative_config.as_posix(), 'MAX_STEPS': str(max_steps)}
     task_file = task_list or ROOT / 'task_files/all_tasks_full_108.txt'
     if repetitions > 1:
         command = [
             sys.executable, 'scripts/n_run.py', '--N', str(repetitions), '--model_name', model,
             '--result_output_path', str(output.resolve()), '--max_workers', str(workers),
             '--config-file', str(relative_config),
+            '--max-steps', str(max_steps),
         ]
         if task_list:
             command += ['--task-list', str(task_list)]
@@ -105,8 +106,9 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--repetitions', type=int, default=1)
     parser.add_argument('--task-list', type=Path)
+    parser.add_argument('--max-steps', type=int, default=200)
     args = parser.parse_args()
-    return run_single(args.model, args.output, args.workers, args.config, args.repetitions, args.task_list)
+    return run_single(args.model, args.output, args.workers, args.config, args.repetitions, args.task_list, args.max_steps)
 
 
 if __name__ == '__main__':

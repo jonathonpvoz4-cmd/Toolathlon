@@ -97,6 +97,9 @@ def has_terminal_result(task_dir: Path) -> bool:
     """Keep completed model outcomes, including model/API failures, on resume."""
     import json
 
+    if (task_dir / 'fatal_model_api.json').exists():
+        return False
+
     try:
         status = json.loads((task_dir / 'status.json').read_text())
         score = json.loads((task_dir / 'eval_res.json').read_text())
@@ -108,6 +111,9 @@ def has_terminal_result(task_dir: Path) -> bool:
         if state in ('timeout', 'max_turn_exceeded'):
             return score['pass'] is None or isinstance(score['pass'], bool)
         if state == 'fail' and score['pass'] is None:
+            from scripts.task_retry import can_retry_api_failure
+            if can_retry_api_failure(task_dir):
+                return False
             trajectory = json.loads((task_dir / 'traj_log.json').read_text())
             # A failed trace is also written when MCP setup fails before the
             # first interaction. Such an empty trace is not a model outcome.
@@ -146,7 +152,7 @@ def task_config_path(config):
     return source.resolve().relative_to(root)
 
 
-async def execute_repetitions(tasks, repetitions, model, output, config, scheduler):
+async def execute_repetitions(tasks, repetitions, model, output, config, scheduler, max_steps=200):
     task_config = task_config_path(config)
     pending = {task: [index for index in range(1, repetitions + 1)
                       if not has_terminal_result(output / f'run{index}' / 'finalpool' / task)]
@@ -187,7 +193,7 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
             destination.mkdir(parents=True, exist_ok=True)
             print(f'[Repeat queued {index}/{repetitions}] {task}', flush=True)
             await scheduler.run_single_task(
-                'finalpool/' + task, 'full', model, 'unified', '200',
+                'finalpool/' + task, 'full', model, 'unified', str(max_steps),
                 timeout=36000, eval_config=str(task_config), dump_path=str(destination),
                 runner='containerized',
             )
@@ -203,7 +209,8 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
     progress()
     reporter = asyncio.create_task(report())
     try:
-        await asyncio.gather(*(chain(task) for task in tasks))
+        from scripts.model_api_guard import gather_or_cancel
+        await gather_or_cancel(chain(task) for task in tasks)
     finally:
         reporter.cancel()
         await asyncio.gather(reporter, return_exceptions=True)
@@ -227,7 +234,7 @@ def summarize(output, repetitions, config, task_list=None):
                         stream.write(path.read_text(errors='replace') + '\n')
 
 
-async def run_repetitions(model, output, repetitions, workers, config, task_list=None):
+async def run_repetitions(model, output, repetitions, workers, config, task_list=None, max_steps=200):
     from run_parallel import AsyncTaskScheduler
     from scripts.platform.task_bridge import job_service_bridge
     root = Path(REPO_ROOT)
@@ -236,7 +243,7 @@ async def run_repetitions(model, output, repetitions, workers, config, task_list
     groups = json.loads((root / 'tasks/finalpool/task_conflict.json').read_text()).get('conflict_groups', [])
     scheduler = AsyncTaskScheduler(groups, workers)
     with job_service_bridge(root):
-        await execute_repetitions(tasks, repetitions, model, output, config, scheduler)
+        await execute_repetitions(tasks, repetitions, model, output, config, scheduler, max_steps)
     summarize(output, repetitions, config, task_list)
     rounds = []
     for index in range(1, repetitions + 1):
@@ -296,6 +303,7 @@ def main() -> int:
     )
     parser.add_argument('--task-list', '--task_list', default=os.getenv('TASK_LIST') or None,
                         help='Task name list file; defaults to all 108 tasks')
+    parser.add_argument('--max-steps', type=int, default=200)
     args = parser.parse_args()
 
     if not 1 <= args.N <= 10:
@@ -304,6 +312,8 @@ def main() -> int:
         parser.error("model_name must be non-empty")
     if args.max_workers < 1:
         parser.error("max_workers must be >= 1")
+    if args.max_steps < 1:
+        parser.error('max-steps must be >= 1')
 
     result_root = os.path.abspath(args.result_output_path)
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.model_name).strip(".") or "model"
@@ -374,7 +384,7 @@ def main() -> int:
     sys.path.insert(0, REPO_ROOT)
     from run_parallel import main_with_signal_handling
     return asyncio.run(main_with_signal_handling(lambda: run_repetitions(
-        args.model_name, model_dir, args.N, args.max_workers, config, task_list)))
+        args.model_name, model_dir, args.N, args.max_workers, config, task_list, args.max_steps)))
 
 
 if __name__ == "__main__":
