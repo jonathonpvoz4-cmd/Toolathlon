@@ -84,7 +84,7 @@ async def test_slow_task_does_not_block_other_repetitions_and_conflicts_stay_ser
 
 
 @pytest.mark.asyncio
-async def test_resume_preserves_failed_model_outcomes_per_repetition(tmp_path, monkeypatch):
+async def test_resume_preserves_failed_model_outcomes_per_repetition(tmp_path, monkeypatch, capsys):
     module = driver()
     result(tmp_path / 'run1/finalpool/task', False)
     result(tmp_path / 'run2/finalpool/task', None, 'fail', [{'role': 'user', 'content': 'task'}])
@@ -95,6 +95,8 @@ async def test_resume_preserves_failed_model_outcomes_per_repetition(tmp_path, m
     monkeypatch.setattr(scheduler, '_execute_task', execute)
     await module.execute_repetitions(['task'], 3, 'model', tmp_path, Path('config'), scheduler)
     assert calls == [('finalpool/task', 'run3')]
+    assert ('completed=2/3 passed=0 incorrect=1 unknown=1 execution_failed=1 remaining=0'
+            in capsys.readouterr().out)
 
 
 @pytest.mark.asyncio
@@ -229,7 +231,8 @@ async def test_failed_preprocess_is_reported_failed_and_does_not_advance_repetit
     assert 'FAILED: finalpool/task' in printed
     assert 'Task process exited with code: 1' in printed
     assert 'SUCCESS:' not in printed
-    assert '[Repeat 2/3]' not in printed
+    assert '[Repeat queued 2/3]' not in printed
+    assert 'completed=0/3 passed=0 incorrect=0 unknown=0 execution_failed=1 remaining=2' in printed
     assert len(commands) == 1
     assert scheduler.failed_tasks == 1
     assert scheduler.completed_tasks == 0
@@ -253,6 +256,7 @@ async def test_scored_model_failure_still_runs_all_repetitions(tmp_path, monkeyp
     await module.execute_repetitions(['task'], 3, 'model', tmp_path, Path('config.json'), scheduler)
     assert len(calls) == 3
     assert scheduler.failed_tasks == 0
+    assert scheduler.incorrect_tasks == (3 if passed is False else 0)
     assert 'FAILED:' not in capsys.readouterr().out
     assert all(module.has_terminal_result(tmp_path / f'run{index}/finalpool/task')
                for index in range(1, 4))

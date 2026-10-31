@@ -9,6 +9,10 @@ import re
 import time
 import subprocess
 import json
+import logging
+import os
+import sys
+import tempfile
 
 
 def wait_for_listeners(ports: list[int], timeout=20):
@@ -45,7 +49,7 @@ def service_ports(root: Path) -> list[int]:
     return sorted(ports)
 
 
-async def forward(ports: list[int], *, bind='127.0.0.1', destination='toolathlon-job', allow_busy=False):
+async def forward(ports: list[int], *, bind='127.0.0.1', destination='toolathlon-job', allow_busy=False, ready_file=None):
     async def copy(reader, writer):
         try:
             while data := await reader.read(65536):
@@ -61,7 +65,9 @@ async def forward(ports: list[int], *, bind='127.0.0.1', destination='toolathlon
             try:
                 remote, target = await asyncio.open_connection(destination, port)
                 await asyncio.gather(copy(reader, target), copy(remote, writer))
-            except (OSError, ConnectionError):
+            except (OSError, ConnectionError) as error:
+                logging.warning('Service bridge connection failed: destination=%s port=%s error=%s',
+                                destination, port, type(error).__name__)
                 writer.close()
         return connect
 
@@ -73,13 +79,44 @@ async def forward(ports: list[int], *, bind='127.0.0.1', destination='toolathlon
             except OSError as error:
                 if not allow_busy or error.errno != 98:
                     raise
-        if not servers:
-            return
+        if ready_file:
+            Path(ready_file).touch()
         await asyncio.Event().wait()
     finally:
         for server in servers:
             server.close()
             await server.wait_closed()
+
+
+@contextlib.contextmanager
+def job_service_bridge(root: Path):
+    """Own the Run's gateway forwarding after application ports are deployed."""
+    if not os.getenv('TOOLATHLON_TASK_NETWORK'):
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix='toolathlon-bridge-') as directory:
+        ready = Path(directory) / 'ready'
+        process = subprocess.Popen([
+            sys.executable, str(Path(__file__).resolve()), '--job-bind',
+            ','.join(map(str, service_ports(root))), '--ready-file', str(ready),
+        ], cwd=root)
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                if process.poll() is not None:
+                    raise RuntimeError('Run service bridge exited during startup')
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Run service bridge startup timed out')
+                time.sleep(.05)
+            yield
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
 def main():
@@ -89,6 +126,7 @@ def main():
     parser.add_argument('--destination', default='toolathlon-job')
     parser.add_argument('--wait')
     parser.add_argument('--job-bind')
+    parser.add_argument('--ready-file')
     args = parser.parse_args()
     if args.ports:
         print(','.join(map(str, service_ports(Path.cwd()))))
@@ -98,7 +136,8 @@ def main():
         network = json.loads(subprocess.check_output(['docker', 'network', 'inspect', 'bridge']))[0]
         gateway = network['IPAM']['Config'][0]['Gateway']
         asyncio.run(forward([int(p) for p in args.job_bind.split(',') if p],
-                            bind=gateway, destination='127.0.0.1', allow_busy=True))
+                            bind=gateway, destination='127.0.0.1', allow_busy=True,
+                            ready_file=args.ready_file))
     elif args.wait is not None:
         ports = [int(p) for p in args.wait.split(',') if p]
         wait_for_listeners(ports)

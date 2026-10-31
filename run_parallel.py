@@ -345,7 +345,8 @@ class AsyncTaskScheduler:
         
         task_start = datetime.now()
         
-        print(f"\n🚀 [{task_start.strftime('%H:%M:%S')}] STARTING: {task_dir_arg}")
+        repetition = Path(dump_path).name
+        print(f"\n🚀 [{task_start.strftime('%H:%M:%S')}] STARTING: {task_dir_arg} ({repetition})")
         print(f"   📝 Log: {log_file}\n     Container log: {container_log_file}")
         if has_lock:
             print(f"   🔒 Running with conflict lock")
@@ -371,7 +372,7 @@ class AsyncTaskScheduler:
             else:
                 eval_res_emoji = "✅" if eval_res else "❌"
             self.correct_tasks += 1 if eval_res else 0
-            self.incorrect_tasks += 1 if not eval_res else 0
+            self.incorrect_tasks += 1 if eval_res is False else 0
             print(f"   🔍 Eval res: {eval_res_emoji}\n     Eval log: {eval_res_file}\n     Run log: {log_file}")
 
             return {

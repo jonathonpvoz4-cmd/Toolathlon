@@ -145,6 +145,119 @@ def test_bridge_readiness_rejects_a_port_without_a_listener():
 
 
 @pytest.mark.asyncio
+async def test_run_bridge_signals_ready_after_binding_without_connecting_upstream(tmp_path):
+    import socket
+    module = bridge_module()
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+    ready = tmp_path / 'ready'
+    proxy = asyncio.create_task(module.forward([port], destination='127.0.0.2', ready_file=ready))
+    try:
+        for _ in range(100):
+            if ready.exists():
+                break
+            await asyncio.sleep(.01)
+        assert ready.exists()
+        module.wait_for_listeners([port], timeout=0)
+        assert not proxy.done()
+    finally:
+        proxy.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await proxy
+
+
+def test_job_service_bridge_waits_once_before_tasks_and_stops_afterwards(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    module = bridge_module()
+    monkeypatch.setenv('TOOLATHLON_TASK_NETWORK', 'toolathlon-tasks')
+    monkeypatch.setattr(module, 'service_ports', lambda root: [2143, 2587])
+    calls = []
+    markers = []
+    def spawn(args, **kwargs):
+        ready = Path(args[-1])
+        assert not ready.exists()
+        markers.append(ready)
+        calls.append('start')
+        return SimpleNamespace(poll=lambda: None, terminate=lambda: calls.append('stop'),
+                               wait=lambda **kwargs: calls.append('wait'))
+    def startup(seconds):
+        assert calls == ['start']
+        # The real bridge writes this only after it has bound every port.
+        markers[0].touch()
+        calls.append('ready')
+    monkeypatch.setattr(module.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(module.time, 'sleep', startup)
+    with module.job_service_bridge(tmp_path):
+        assert calls == ['start', 'ready']
+        for _ in range(108):
+            calls.append('task')
+    assert calls.count('start') == 1
+    assert calls[-2:] == ['stop', 'wait']
+
+
+def test_job_bridge_startup_failure_does_not_launch_tasks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    module = bridge_module()
+    monkeypatch.setenv('TOOLATHLON_TASK_NETWORK', 'toolathlon-tasks')
+    monkeypatch.setattr(module, 'service_ports', lambda root: [2143])
+    monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(poll=lambda: 1))
+    with pytest.raises(RuntimeError, match='exited during startup'):
+        with module.job_service_bridge(tmp_path):
+            pytest.fail('tasks started before their bridge was ready')
+
+
+@pytest.mark.asyncio
+async def test_delayed_gateway_start_is_ready_before_task_connections(tmp_path, monkeypatch):
+    import os
+    module = bridge_module()
+    connections = []
+    async def service(reader, writer):
+        connections.append(True)
+        writer.write(b'* OK IMAP ready\r\n')
+        await writer.drain()
+        await reader.read(100)
+        writer.close()
+        await writer.wait_closed()
+    upstream = await asyncio.start_server(service, '127.0.0.1', 0)
+    port = upstream.sockets[0].getsockname()[1]
+    config = tmp_path / 'global_preparation/deploy_containers.sh'
+    config.parent.mkdir()
+    names = ('CANVAS_HTTP_PORT', 'CANVAS_HTTPS_PORT', 'POSTE_WEB_PORT', 'POSTE_SMTP_PORT',
+             'POSTE_IMAP_PORT', 'POSTE_SUB_PORT', 'WOO_PORT')
+    config.write_text(''.join(f'{name}={port}\n' for name in names))
+    docker = tmp_path / 'docker'
+    docker.write_text('#!/bin/sh\nsleep 0.3\nprintf \'[{"IPAM":{"Config":[{"Gateway":"127.0.0.2"}]}}]\\n\'\n')
+    docker.chmod(0o700)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('TOOLATHLON_TASK_NETWORK', 'toolathlon-tasks')
+    proxy = None
+    try:
+        with module.job_service_bridge(tmp_path):
+            assert connections == []  # Startup did not probe the mail service.
+            proxy = asyncio.create_task(module.forward([port], bind='127.0.0.3', destination='127.0.0.2'))
+            for _ in range(100):
+                try:
+                    reader, writer = await asyncio.open_connection('127.0.0.3', port)
+                    break
+                except ConnectionRefusedError:
+                    await asyncio.sleep(.01)
+            assert await asyncio.wait_for(reader.readline(), 2) == b'* OK IMAP ready\r\n'
+            writer.write(b'a LOGOUT\r\n')
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+            assert len(connections) == 1
+    finally:
+        if proxy:
+            proxy.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await proxy
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_mysql_diagnostics_keep_first_failure_and_exclude_pod_credentials(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location('mysql_diagnostics', Path(__file__).resolve().parents[1] / 'scripts/platform/run.py')
     module = importlib.util.module_from_spec(spec)

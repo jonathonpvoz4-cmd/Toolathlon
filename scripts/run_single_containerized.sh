@@ -642,8 +642,6 @@ if [ -n "${TOOLATHLON_TASK_NETWORK:-}" ]; then
     bridge_ports=$(uv run python scripts/platform/task_bridge.py --ports)
     $CONTAINER_RUNTIME exec "$CONTAINER_NAME" \
         /workspace/.venv/bin/python /workspace/scripts/platform/kind_bridge.py --install
-    uv run python scripts/platform/task_bridge.py --job-bind "$bridge_ports" \
-        >> "$CONTAINER_LOG_DIR/job-bridge.log" 2>&1 &
     $CONTAINER_RUNTIME exec -d "$CONTAINER_NAME" \
         /workspace/.venv/bin/python /workspace/scripts/platform/task_bridge.py \
         --forward "$bridge_ports"

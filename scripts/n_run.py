@@ -155,6 +155,29 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
     total = len(tasks) * repetitions
     print(f'Checkpoint: preserving {total - scheduler.total_tasks}/{total} terminal results; '
           f'executing {scheduler.total_tasks} task attempts.', flush=True)
+    counts = {'passed': 0, 'incorrect': 0, 'unknown': 0, 'execution_failed': 0}
+
+    def outcome(directory):
+        passed = json.loads((directory / 'eval_res.json').read_text()).get('pass')
+        return 'passed' if passed is True else 'incorrect' if passed is False else 'unknown'
+
+    for task in tasks:
+        for index in range(1, repetitions + 1):
+            if index not in pending[task]:
+                counts[outcome(output / f'run{index}' / 'finalpool' / task)] += 1
+
+    def progress():
+        completed = counts['passed'] + counts['incorrect'] + counts['unknown']
+        remaining = total - completed - counts['execution_failed']
+        print(f'[Repetitions Progress] completed={completed}/{total} '
+              f'passed={counts["passed"]} incorrect={counts["incorrect"]} '
+              f'unknown={counts["unknown"]} execution_failed={counts["execution_failed"]} '
+              f'remaining={remaining}', flush=True)
+
+    async def report():
+        while True:
+            await asyncio.sleep(60)
+            progress()
 
     async def chain(task):
         # Complete task execution, scoring and cleanup before its next attempt.
@@ -162,18 +185,28 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
         for index in pending[task]:
             destination = output / f'run{index}'
             destination.mkdir(parents=True, exist_ok=True)
-            print(f'[Repeat {index}/{repetitions}] {task}', flush=True)
+            print(f'[Repeat queued {index}/{repetitions}] {task}', flush=True)
             await scheduler.run_single_task(
                 'finalpool/' + task, 'full', model, 'unified', '200',
                 timeout=36000, eval_config=str(task_config), dump_path=str(destination),
                 runner='containerized',
             )
             if not has_terminal_result(destination / 'finalpool' / task):
+                counts['execution_failed'] += 1
+                progress()
                 print(f'[Repeat {index}/{repetitions}] {task}: incomplete; '
                       'remaining repetitions deferred until resume.', flush=True)
                 return
+            counts[outcome(destination / 'finalpool' / task)] += 1
+            progress()
 
-    await asyncio.gather(*(chain(task) for task in tasks))
+    progress()
+    reporter = asyncio.create_task(report())
+    try:
+        await asyncio.gather(*(chain(task) for task in tasks))
+    finally:
+        reporter.cancel()
+        await asyncio.gather(reporter, return_exceptions=True)
 
 
 def summarize(output, repetitions, config, task_list=None):
@@ -196,12 +229,14 @@ def summarize(output, repetitions, config, task_list=None):
 
 async def run_repetitions(model, output, repetitions, workers, config, task_list=None):
     from run_parallel import AsyncTaskScheduler
+    from scripts.platform.task_bridge import job_service_bridge
     root = Path(REPO_ROOT)
     tasks = select_tasks(task_list)
     random.shuffle(tasks)
     groups = json.loads((root / 'tasks/finalpool/task_conflict.json').read_text()).get('conflict_groups', [])
     scheduler = AsyncTaskScheduler(groups, workers)
-    await execute_repetitions(tasks, repetitions, model, output, config, scheduler)
+    with job_service_bridge(root):
+        await execute_repetitions(tasks, repetitions, model, output, config, scheduler)
     summarize(output, repetitions, config, task_list)
     rounds = []
     for index in range(1, repetitions + 1):

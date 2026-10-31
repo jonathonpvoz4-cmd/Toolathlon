@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.n_run import has_terminal_result, select_tasks
 from scripts.mcphub.run_with_workspace import terminate
+from scripts.platform.task_bridge import job_service_bridge
 
 
 def run_step(args: list[str], log: Path, env: dict[str, str]) -> int:
@@ -85,7 +86,11 @@ def run_single(model: str, output: Path, workers: int, config: Path, repetitions
         (['bash', 'scripts/run_parallel_for_n_runs.sh', model, str(run_dir), 'unified', str(workers)], 'run_parallel.log'),
     ]
     for command, log in steps:
-        code = run_step(command, run_dir / log, env)
+        if log == 'run_parallel.log':
+            with job_service_bridge(ROOT):
+                code = run_step(command, run_dir / log, env)
+        else:
+            code = run_step(command, run_dir / log, env)
         if code:
             print(f'{command[1]} failed (exit {code}); see {run_dir / log}', file=sys.stderr, flush=True)
             return code
