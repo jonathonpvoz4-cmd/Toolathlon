@@ -143,7 +143,7 @@ async def main():
         # by its original configuration, never by model-specific example files.
         original = json.loads(Path('scripts/formal_run_v0.json').read_text())
         original['agent']['model'] = {'short_name': options['model'], 'provider': 'unified'}
-        original['agent']['generation']['max_tokens'] = 65536
+        original['agent']['generation']['max_tokens'] = 262144
         original['agent']['generation'].update(options.get('generation', {}))
         # The generated model configuration travels with the run snapshot.
         config_path = Path('scripts/platform-model.json')
@@ -155,7 +155,8 @@ async def main():
                 '--', '.venv/bin/python', 'scripts/platform/single_run.py',
                 '--model', options['model'], '--output', '/out/results',
                 '--workers', str(options['concurrency']), '--config', str(config_path),
-                '--repetitions', str(options.get('repetitions', 1)), '--task-list', str(task_list.resolve())]
+                '--repetitions', str(options.get('repetitions', 1)), '--task-list', str(task_list.resolve()),
+                '--max-steps', str(options.get('max_steps', 200))]
         (assets / 'workspace-started').touch()
         child = await asyncio.create_subprocess_exec(*args, env=env, start_new_session=True)
         waiter = asyncio.create_task(child.wait())

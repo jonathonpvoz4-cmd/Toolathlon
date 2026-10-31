@@ -300,6 +300,7 @@ for platform_env in TOOLATHLON_CALLBACK_BASE_URL TOOLATHLON_REAL_BASE_URL TOOLAT
     if [[ -v "$platform_env" ]]; then START_CONTAINER_ARGS+=("--env" "$platform_env"); fi
 done
 START_CONTAINER_ARGS+=("--env" "TOOLATHLON_PLATFORM_TASK_ID=$task_instance_id")
+START_CONTAINER_ARGS+=("--env" "TOOLATHLON_FATAL_API_FILE=/workspace/dumps/fatal_model_api.json")
 
 # Add socket mount based on container runtime
 if [ "$CONTAINER_RUNTIME" = "podman" ]; then

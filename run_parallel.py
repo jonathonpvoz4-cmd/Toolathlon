@@ -315,6 +315,9 @@ class AsyncTaskScheduler:
                            runner: str = "containerized", runmode: str = "normal",
                            agent_framework: Optional[str] = None):
         """Actually run the task and collect result info."""
+        from scripts.model_api_guard import FatalModelAPIError, MARKER
+        if getattr(self, '_fatal_model_api', None):
+            raise self._fatal_model_api
         if runner == "decoupled":
             command = (
                 f"TOOLATHLON_PARENT_CAPTURES_RUN_LOG=1 "
@@ -338,6 +341,12 @@ class AsyncTaskScheduler:
             tasks_folder = ""
             task_name = task_dir_arg
 
+        from scripts.task_retry import can_retry_api_failure, claim_api_retry
+        task_result_dir = Path(dump_path) / tasks_folder / task_name
+        # A resumed API failure consumes the same single retry as a live failure.
+        resumed_api_retry = can_retry_api_failure(task_result_dir)
+        if resumed_api_retry:
+            claim_api_retry(task_result_dir)
         self._archive_previous_results(dump_path, tasks_folder, task_name)
 
         log_file = os.path.join(dump_path, tasks_folder, task_name, "run.log")
@@ -350,9 +359,65 @@ class AsyncTaskScheduler:
         print(f"   📝 Log: {log_file}\n     Container log: {container_log_file}")
         if has_lock:
             print(f"   🔒 Running with conflict lock")
-        
+
+        async def guarded_command(command, path):
+            import json
+            work = asyncio.create_task(run_command_async(command, path, timeout_seconds=timeout, scheduler=self))
+
+            def check():
+                marker = Path(path).parent / MARKER
+                if not marker.exists():
+                    return
+                payload = json.loads(marker.read_text())
+                reason = payload.get('reason')
+                if reason not in {'authentication_failed', 'billing_exhausted', 'service_stopped'}:
+                    raise RuntimeError('Invalid model API circuit breaker marker')
+                # A fatal error in a retry must also make the formal checkpoint
+                # resumable, even if its ordinary API retry was already spent.
+                task_result_dir.mkdir(parents=True, exist_ok=True)
+                (task_result_dir / MARKER).write_text(json.dumps(payload))
+                self._fatal_model_api = FatalModelAPIError(
+                    f'Model API circuit breaker: {reason}; stopping this Job. Restore service then Resume.')
+                print(str(self._fatal_model_api), flush=True)
+                raise self._fatal_model_api
+
+            async def monitor():
+                while True:
+                    check()
+                    await asyncio.sleep(.5)
+
+            watcher = asyncio.create_task(monitor())
+            try:
+                done, _ = await asyncio.wait([work, watcher], return_when=asyncio.FIRST_COMPLETED)
+                if watcher in done:
+                    await watcher
+                value = await work
+                check()
+                return value
+            finally:
+                for pending in (work, watcher):
+                    if not pending.done():
+                        pending.cancel()
+                await asyncio.gather(work, watcher, return_exceptions=True)
+
+        async def execute_api_retry():
+            import shutil
+            retry_dump = Path(dump_path).with_name(Path(dump_path).name + '_api_retry')
+            retry_task = retry_dump / tasks_folder / task_name
+            retry_command = command.replace(f' {dump_path} ', f' {retry_dump} ', 1)
+            print(f'[API retry 1/1] {task_dir_arg} ({repetition}); output: {retry_task}', flush=True)
+            retried = await guarded_command(retry_command, str(retry_task / 'run.log'))
+            self._archive_previous_results(dump_path, tasks_folder, task_name)
+            if retry_task.exists():
+                shutil.copytree(retry_task, task_result_dir, dirs_exist_ok=True)
+            return retried
+
         try:
-            result = await run_command_async(command, log_file, timeout_seconds=timeout, scheduler=self)
+            result = (await execute_api_retry() if resumed_api_retry else
+                      await guarded_command(command, log_file))
+            if not resumed_api_retry and can_retry_api_failure(task_result_dir):
+                claim_api_retry(task_result_dir)
+                result = await execute_api_retry()
             from scripts.n_run import has_terminal_result
             if not result['success'] and not has_terminal_result(Path(dump_path) / tasks_folder / task_name):
                 raise RuntimeError(f"Task process exited with code: {result['returncode']}")
@@ -386,6 +451,8 @@ class AsyncTaskScheduler:
                 'model_short_name': model_short_name
             }
             
+        except FatalModelAPIError:
+            raise
         except asyncio.CancelledError:
             # Preserve completed grading. Cancellation is an execution state,
             # never a synthetic failed answer or a change to evaluation results.
@@ -772,13 +839,12 @@ async def main():
     progress_task = asyncio.create_task(progress_reporter())
     
     print("Starting task execution...\n")
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    
-    progress_task.cancel()
+    from scripts.model_api_guard import gather_or_cancel
     try:
-        await progress_task
-    except asyncio.CancelledError:
-        pass
+        results = await gather_or_cancel(tasks)
+    finally:
+        progress_task.cancel()
+        await asyncio.gather(progress_task, return_exceptions=True)
     
     print(f"\n{'='*60}")
     print(f"EXECUTION COMPLETE!")

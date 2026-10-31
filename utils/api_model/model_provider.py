@@ -33,6 +33,7 @@ from typing_extensions import Literal, Annotated, TypeAlias
 from openai._utils import PropertyInfo
 
 from utils.api_model.usage_stats import add_cached_token_details
+from scripts.model_api_guard import raise_if_fatal
 
 from agents.items import ItemHelpers
 from agents.version import __version__
@@ -1248,7 +1249,8 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
 
                 return model_response
             except Exception as e:
-                error_str = str(e)                
+                raise_if_fatal(e)
+                error_str = str(e)
                 # Detect various forms of context too long errors
                 context_too_long = False
                 current_tokens, max_tokens = None, None
@@ -1430,7 +1432,8 @@ class OpenAIResponsesModelWithRetry(OpenAIResponsesModel):
                                 print("ASSISTANT: ", item.content[0].text.strip())
                 return model_response
             except Exception as e:
-                error_str = str(e)       
+                raise_if_fatal(e)
+                error_str = str(e)
                 # Detect various forms of context too long errors
                 context_too_long = False
                 current_tokens, max_tokens = None, None
