@@ -974,6 +974,9 @@ class TaskAgent:
                 },
                 "status": self.task_status.value,
                 'messages': complete_messages,
+                'interrupted_model_output': getattr(self, 'interrupted_model_output', None),
+                'partial_stream_files': [str(path.relative_to(self.task_config.task_root))
+                                         for path in sorted((Path(self.task_config.task_root) / 'model_streams').glob('*.partial.jsonl'))],
                 'key_stats': {**self.stats, **session_stats},
                 'agent_cost': self.agent_cost,
                 'user_cost': self.user_cost,
@@ -995,6 +998,7 @@ class TaskAgent:
 
         # Cache current working directory
         current_dir = os.path.abspath(os.getcwd())
+        model_execution_started = False
 
         try:
             if not self.workspace_prepared:
@@ -1033,6 +1037,7 @@ class TaskAgent:
             self.status_manager.update_running("running")
 
             # Main interaction loop
+            model_execution_started = True
             await self.run_interaction_loop(os.path.abspath(self.task_config.task_root))
 
             # Switch back to the original cwd
@@ -1050,12 +1055,25 @@ class TaskAgent:
             if self.task_status == TaskStatus.SUCCESS:
                 self._remove_checkpoint()
                 
+        except asyncio.CancelledError:
+            # The phase timeout cancels the agent without killing the shell
+            # that must still restore evaluator artifacts and score the task.
+            self.task_status = TaskStatus.INTERRUPTED
+            from utils.api_model.interrupted_stream import agent_budget_state
+            state = agent_budget_state.get()
+            self.status_manager.update_running(
+                "timeout" if state and state['expired'] and model_execution_started else "cancelled"
+            )
+            raise
         except KeyboardInterrupt:
             self._debug_print("Task interrupted by user")
             if self.task_status != TaskStatus.INTERRUPTED:
                 self.task_status = TaskStatus.INTERRUPTED
                 
         except Exception as e:
+            from utils.api_model.interrupted_stream import ModelOutputInterrupted
+            if isinstance(e, ModelOutputInterrupted):
+                self.interrupted_model_output = e.partial_output
             # max-turn logic updates the status in the interaction loop
             # but RuntimeError("Failed to get agent response...") brings us here,
             # so update status here as well

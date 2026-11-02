@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -19,10 +20,11 @@ from utils.api_model.model_provider import (
     OpenAIChatCompletionsModelWithRetry, TruncatedStreamError,
     ConverterWithExplicitReasoningContent, _dump_model,
 )
+from utils.api_model.interrupted_stream import ModelOutputInterrupted, stream_output_dir
 
 
 class ModelStreamingTests(unittest.IsolatedAsyncioTestCase):
-    async def collect(self, deltas, finish='stop', usage=False):
+    async def collect(self, deltas, finish='stop', usage=False, read_error=False):
         def chunk(delta, reason=None):
             return {'id': 'test', 'object': 'chat.completion.chunk', 'created': 1,
                     'model': 'test', 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
@@ -38,6 +40,12 @@ class ModelStreamingTests(unittest.IsolatedAsyncioTestCase):
         requests = []
         async def handle(request):
             requests.append(json.loads(request.content))
+            if read_error:
+                class BrokenStream(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        yield wire.replace('data: [DONE]\n\n', '').encode()
+                        raise httpx.ReadTimeout('stream interrupted')
+                return httpx.Response(200, stream=BrokenStream(), headers={'content-type': 'text/event-stream'})
             return httpx.Response(200, content=wire.encode(), headers={'content-type': 'text/event-stream'})
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
             model = OpenAIChatCompletionsModelWithRetry(
@@ -89,8 +97,61 @@ class ModelStreamingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.output[0].content[0].text, 'unfinished')
 
     async def test_stream_without_finish_marker_is_incomplete(self):
-        with self.assertRaises(TruncatedStreamError):
+        with self.assertRaises(ModelOutputInterrupted) as captured:
             await self.collect([{'content': 'unfinished'}], finish=None)
+        self.assertEqual(captured.exception.partial_output['content'], 'unfinished')
+
+    async def test_empty_stream_without_finish_marker_remains_retryable(self):
+        with self.assertRaises(TruncatedStreamError):
+            await self.collect([], finish=None)
+
+    async def test_read_timeout_after_reasoning_preserves_output_without_retry(self):
+        with self.assertRaises(ModelOutputInterrupted) as captured:
+            await self.collect([{'reasoning_content': 'unfinished thinking'}], finish=None, read_error=True)
+        self.assertEqual(captured.exception.partial_output['reasoning_content'], 'unfinished thinking')
+
+    async def test_interrupted_reasoning_is_journaled_and_not_retried(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            token = stream_output_dir.set(directory)
+            try:
+                with self.assertRaises(ModelOutputInterrupted) as captured:
+                    await self.collect([{'reasoning': '思考中'}, {'reasoning_content': '继续'}], finish=None)
+                self.assertEqual(captured.exception.partial_output['reasoning_content'], '思考中继续')
+                files = list(Path(directory).glob('model_streams/*.partial.jsonl'))
+                self.assertEqual(len(files), 1)
+                self.assertIn('思考中', files[0].read_text())
+            finally:
+                stream_output_dir.reset(token)
+
+    async def test_partial_tool_arguments_are_not_returned_for_execution(self):
+        with self.assertRaises(ModelOutputInterrupted) as captured:
+            await self.collect([{'reasoning': 'use tool'}, {'tool_calls': [
+                {'index': 0, 'id': 'a', 'type': 'function',
+                 'function': {'name': 'write', 'arguments': '{"x":'}}]}], finish=None)
+        self.assertTrue(captured.exception.partial_output['incomplete_tool_calls'])
+
+    async def test_model_retry_loop_does_not_regenerate_interrupted_output(self):
+        model = OpenAIChatCompletionsModelWithRetry(
+            'test', AsyncOpenAI(api_key='test'), debug=False, retry_times=2,
+            retry_delay=0, short_model_name='test',
+        )
+        model.raw_get_response = AsyncMock(side_effect=ModelOutputInterrupted(
+            'Model output ended without a finish_reason', reasoning='thinking',
+        ))
+        with self.assertRaises(ModelOutputInterrupted):
+            await model.get_response()
+        self.assertEqual(model.raw_get_response.await_count, 1)
+
+    async def test_model_retry_loop_still_retries_empty_stream(self):
+        model = OpenAIChatCompletionsModelWithRetry(
+            'test', AsyncOpenAI(api_key='test'), debug=False, retry_times=2,
+            retry_delay=0, short_model_name='test',
+        )
+        model.raw_get_response = AsyncMock(side_effect=TruncatedStreamError('stream ended before a finish_reason'))
+        with self.assertRaisesRegex(Exception, 'Failed to get response after 2 retries'):
+            await model.get_response()
+        self.assertEqual(model.raw_get_response.await_count, 2)
 
     async def test_usage_only_terminal_chunk_is_retained(self):
         response = await self.collect([{'reasoning': 'think'}, {'content': 'ok'}], usage=True)

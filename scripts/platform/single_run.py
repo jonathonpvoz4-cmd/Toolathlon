@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from scripts.n_run import has_terminal_result, select_tasks
+from scripts.n_run import has_terminal_result, retain_timeout_result, select_tasks
 from scripts.mcphub.run_with_workspace import terminate
 from scripts.platform.task_bridge import job_service_bridge
 
@@ -73,6 +73,8 @@ def run_single(model: str, output: Path, workers: int, config: Path, repetitions
     if task_file.is_file():
         tasks = [line.strip() for line in task_file.read_text().splitlines()
                  if line.strip() and not line.lstrip().startswith('#')]
+        for task in tasks:
+            retain_timeout_result(run_dir / 'finalpool' / task)
         pending = [task for task in tasks if not has_terminal_result(run_dir / 'finalpool' / task)]
         print(f'Checkpoint: preserving {len(tasks) - len(pending)}/{len(tasks)} terminal results; '
               f'executing {len(pending)} tasks.', flush=True)

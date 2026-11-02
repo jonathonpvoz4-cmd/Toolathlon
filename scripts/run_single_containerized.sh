@@ -678,8 +678,9 @@ else
     CURRENT_CONTAINER_BUNDLE="$PREPROCESS_CONTAINER_BUNDLE"
 
     echo "Step 3.1: Running preprocess..."
-    set +e
-    run_container_phase \
+    for PREPROCESS_ATTEMPT in 1 2; do
+      set +e
+      run_container_phase \
         uv run python -m scripts.decoupled.container_preprocess \
         --eval_config "$eval_config" \
         --task_dir "$task_dir_arg" \
@@ -688,8 +689,13 @@ else
         --provider "$provider" \
         --bundle_file "$PREPROCESS_CONTAINER_BUNDLE" \
         --debug
-    PREPROCESS_EXIT_CODE=$?
-    set -e
+      PREPROCESS_EXIT_CODE=$?
+      set -e
+      if [ "$PREPROCESS_EXIT_CODE" -eq 0 ]; then break; fi
+      if [ "$PREPROCESS_ATTEMPT" -eq 1 ]; then
+        echo "Preprocess failed; retrying this task's preprocessing once" >&2
+      fi
+    done
     if [ "$PREPROCESS_EXIT_CODE" -ne 0 ]; then
         echo "✗ Preprocess failed, exit code: $PREPROCESS_EXIT_CODE" >&2
         exit "$PREPROCESS_EXIT_CODE"
@@ -743,11 +749,14 @@ with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
     fi
 
     echo "Step 3.3: Running prepared agent..."
+    AGENT_TIMEOUT_SECONDS=$(( ${TOOLATHLON_TASK_TIMEOUT:-36000} - SECONDS ))
+    if [ "$AGENT_TIMEOUT_SECONDS" -lt 1 ]; then AGENT_TIMEOUT_SECONDS=1; fi
     stage_trusted_bundle
     set +e
     run_container_phase \
         uv run python -m scripts.containerized.container_agent \
         --bundle_file "$CURRENT_CONTAINER_BUNDLE" \
+        --timeout-seconds "$AGENT_TIMEOUT_SECONDS" \
         --debug
     AGENT_EXIT_CODE=$?
     set -e

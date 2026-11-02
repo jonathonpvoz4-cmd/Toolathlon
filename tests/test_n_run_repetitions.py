@@ -25,6 +25,29 @@ def driver():
     return module
 
 
+def test_legacy_timeout_is_retained_without_claiming_it_was_graded(tmp_path):
+    module = driver()
+    directory = tmp_path / 'run1/finalpool/task'
+    directory.mkdir(parents=True)
+    (directory / 'status.json').write_text(json.dumps({
+        'preprocess': 'done', 'running': 'timeout', 'evaluation': None,
+    }))
+    module.retain_timeout_result(directory)
+    score = json.loads((directory / 'eval_res.json').read_text())
+    assert score == {'pass': None, 'details': 'Execution budget exhausted; no evaluator result available',
+                     'outcome': 'ungraded_timeout'}
+    assert module.has_terminal_result(directory)
+    module.retain_timeout_result(directory)
+
+
+def test_preprocess_failure_is_still_resumable(tmp_path):
+    module = driver()
+    (tmp_path / 'status.json').write_text(json.dumps({'preprocess': 'fail', 'running': None}))
+    module.retain_timeout_result(tmp_path)
+    assert not (tmp_path / 'eval_res.json').exists()
+    assert not module.has_terminal_result(tmp_path)
+
+
 def scheduler_class():
     # Execute the native scheduling code without importing model SDK/config files.
     node = next(node for node in ast.parse((ROOT / 'run_parallel.py').read_text()).body
