@@ -362,7 +362,12 @@ class AsyncTaskScheduler:
 
         async def guarded_command(command, path):
             import json
-            work = asyncio.create_task(run_command_async(command, path, timeout_seconds=timeout, scheduler=self))
+            # Let the agent phase stop itself, save its trace, and return to
+            # the live evaluator. Keep a bounded outer watchdog for teardown.
+            if runner == 'containerized':
+                command = f'TOOLATHLON_TASK_TIMEOUT={int(timeout)} ' + command
+            watchdog = timeout + 600 if runner == 'containerized' else timeout
+            work = asyncio.create_task(run_command_async(command, path, timeout_seconds=watchdog, scheduler=self))
 
             def check():
                 marker = Path(path).parent / MARKER

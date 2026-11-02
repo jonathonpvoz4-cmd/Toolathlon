@@ -93,6 +93,20 @@ def run_step(cmd, log_path):
         return proc.returncode
 
 
+def retain_timeout_result(task_dir: Path) -> None:
+    """Record an ungraded scheduler timeout, never pretend it was evaluated."""
+    if (task_dir / 'eval_res.json').exists() or (task_dir / 'fatal_model_api.json').exists():
+        return
+    try:
+        status = json.loads((task_dir / 'status.json').read_text())
+    except (OSError, ValueError):
+        return
+    if status.get('preprocess') == 'done' and status.get('running') == 'timeout':
+        with (task_dir / 'eval_res.json').open('x') as stream:
+            json.dump({'pass': None, 'details': 'Execution budget exhausted; no evaluator result available',
+                       'outcome': 'ungraded_timeout'}, stream)
+
+
 def has_terminal_result(task_dir: Path) -> bool:
     """Keep completed model outcomes, including model/API failures, on resume."""
     import json
@@ -154,6 +168,9 @@ def task_config_path(config):
 
 async def execute_repetitions(tasks, repetitions, model, output, config, scheduler, max_steps=200):
     task_config = task_config_path(config)
+    for task in tasks:
+        for index in range(1, repetitions + 1):
+            retain_timeout_result(output / f'run{index}' / 'finalpool' / task)
     pending = {task: [index for index in range(1, repetitions + 1)
                       if not has_terminal_result(output / f'run{index}' / 'finalpool' / task)]
                for task in tasks}
@@ -197,6 +214,7 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
                 timeout=36000, eval_config=str(task_config), dump_path=str(destination),
                 runner='containerized',
             )
+            retain_timeout_result(destination / 'finalpool' / task)
             if not has_terminal_result(destination / 'finalpool' / task):
                 counts['execution_failed'] += 1
                 progress()

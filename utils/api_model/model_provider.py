@@ -34,6 +34,7 @@ from openai._utils import PropertyInfo
 
 from utils.api_model.usage_stats import add_cached_token_details
 from scripts.model_api_guard import raise_if_fatal
+from utils.api_model.interrupted_stream import ModelOutputInterrupted, StreamJournal
 
 from agents.items import ItemHelpers
 from agents.version import __version__
@@ -620,6 +621,7 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
         stream: AsyncStream[ChatCompletionChunk],
     ) -> AsyncIterator[TResponseStreamEvent]:
         reasoning_parts: list[str] = []
+        content_parts: list[str] = []
         saw_terminal_finish_reason = False
         # Diagnostic counters (see `_stream_diag`).
         finish_reasons: list[str] = []
@@ -639,7 +641,26 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
         async def tee() -> AsyncIterator[ChatCompletionChunk]:
             nonlocal saw_terminal_finish_reason, n_content_chunks, n_reasoning_chunks
             nonlocal n_tool_call_chunks, content_chars, text_tail
-            async for chunk in stream:
+            journal = StreamJournal()
+            async def recorded_chunks():
+                try:
+                    async for chunk in stream:
+                        choices = getattr(chunk, 'choices', None)
+                        if choices and getattr(choices[0], 'delta', None):
+                            journal.write(choices[0].delta.model_dump(exclude_none=True))
+                        yield chunk
+                except Exception as error:
+                    if reasoning_parts or content_parts:
+                        raise ModelOutputInterrupted(
+                            f'Model output interrupted: {type(error).__name__}',
+                            reasoning=''.join(reasoning_parts), content=''.join(content_parts),
+                            tool_calls=bool(n_tool_call_chunks),
+                        ) from error
+                    raise
+                finally:
+                    journal.close(completed=saw_terminal_finish_reason)
+
+            async for chunk in recorded_chunks():
                 try:
                     choices = getattr(chunk, "choices", None)
                     if choices:
@@ -655,6 +676,7 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                             # whether the max_tokens cap is ever reached.
                             delta_content = getattr(delta, "content", None)
                             if delta_content:
+                                content_parts.append(delta_content)
                                 n_content_chunks += 1
                                 content_chars += len(delta_content)
                                 text_tail = (text_tail + delta_content)[-_TEXT_TAIL_CHARS:]
@@ -702,6 +724,12 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                         )
                     )
                 if not saw_terminal_finish_reason:
+                    if reasoning_parts or content_parts:
+                        raise ModelOutputInterrupted(
+                            'Model output ended without a finish_reason; not regenerating this turn',
+                            reasoning=''.join(reasoning_parts), content=''.join(content_parts),
+                            tool_calls=bool(n_tool_call_chunks),
+                        )
                     raise TruncatedStreamError(
                         "stream ended before a finish_reason"
                     )
@@ -1248,6 +1276,8 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
                 #     )
 
                 return model_response
+            except ModelOutputInterrupted:
+                raise
             except Exception as e:
                 raise_if_fatal(e)
                 error_str = str(e)
