@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -20,7 +20,7 @@ from utils.api_model.model_provider import (
     OpenAIChatCompletionsModelWithRetry, TruncatedStreamError,
     ConverterWithExplicitReasoningContent, _dump_model,
 )
-from utils.api_model.interrupted_stream import ModelOutputInterrupted, stream_output_dir
+from utils.api_model.interrupted_stream import ModelOutputInterrupted, stream_output_dir, agent_budget_state
 
 
 class ModelStreamingTests(unittest.IsolatedAsyncioTestCase):
@@ -152,6 +152,70 @@ class ModelStreamingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Exception, 'Failed to get response after 2 retries'):
             await model.get_response()
         self.assertEqual(model.raw_get_response.await_count, 2)
+
+    async def test_short_incomplete_stream_retries_and_recovers(self):
+        model = OpenAIChatCompletionsModelWithRetry(
+            'test', AsyncOpenAI(api_key='test'), debug=False, retry_delay=0,
+            short_model_name='test',
+        )
+        error = ModelOutputInterrupted('missing finish', reasoning='partial', missing_finish_reason=True)
+        response = SimpleNamespace(output=[])
+        model.raw_get_response = AsyncMock(side_effect=[error, response])
+        with patch('utils.api_model.model_provider.monotonic', side_effect=[0, 2999, 3000]):
+            self.assertIs(await model.get_response(), response)
+        self.assertEqual(model.raw_get_response.await_count, 2)
+
+    async def test_short_incomplete_stream_exhausts_existing_ten_attempts(self):
+        model = OpenAIChatCompletionsModelWithRetry(
+            'test', AsyncOpenAI(api_key='test'), debug=False, retry_delay=0,
+            short_model_name='test',
+        )
+        error = ModelOutputInterrupted('missing finish', content='partial', missing_finish_reason=True)
+        model.raw_get_response = AsyncMock(side_effect=error)
+        with self.assertRaisesRegex(Exception, 'Failed to get response after 10 retries'):
+            await model.get_response()
+        self.assertEqual(model.raw_get_response.await_count, 10)
+
+    async def test_fifty_minute_incomplete_stream_does_not_retry(self):
+        for error in [
+            ModelOutputInterrupted('missing finish', reasoning='partial', missing_finish_reason=True),
+            TruncatedStreamError('stream ended before a finish_reason'),
+        ]:
+            model = OpenAIChatCompletionsModelWithRetry(
+                'test', AsyncOpenAI(api_key='test'), debug=False, retry_delay=0,
+                short_model_name='test',
+            )
+            model.raw_get_response = AsyncMock(side_effect=error)
+            with patch('utils.api_model.model_provider.monotonic', side_effect=[0, 3000]):
+                with self.assertRaises(type(error)):
+                    await model.get_response()
+            self.assertEqual(model.raw_get_response.await_count, 1)
+
+    async def test_expired_agent_budget_prevents_incomplete_stream_retry(self):
+        model = OpenAIChatCompletionsModelWithRetry(
+            'test', AsyncOpenAI(api_key='test'), debug=False, retry_delay=0,
+            short_model_name='test',
+        )
+        error = ModelOutputInterrupted('missing finish', reasoning='partial', missing_finish_reason=True)
+        model.raw_get_response = AsyncMock(side_effect=error)
+        token = agent_budget_state.set({'expired': True})
+        try:
+            with self.assertRaises(ModelOutputInterrupted):
+                await model.get_response()
+        finally:
+            agent_budget_state.reset(token)
+        self.assertEqual(model.raw_get_response.await_count, 1)
+
+    async def test_cancellation_is_not_retried(self):
+        import asyncio
+        model = OpenAIChatCompletionsModelWithRetry(
+            'test', AsyncOpenAI(api_key='test'), debug=False, retry_delay=0,
+            short_model_name='test',
+        )
+        model.raw_get_response = AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await model.get_response()
+        self.assertEqual(model.raw_get_response.await_count, 1)
 
     async def test_usage_only_terminal_chunk_is_retained(self):
         response = await self.collect([{'reasoning': 'think'}, {'content': 'ok'}], usage=True)

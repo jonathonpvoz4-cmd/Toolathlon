@@ -3,6 +3,7 @@ import re
 import os
 import json
 import warnings
+from time import monotonic
 from contextlib import contextmanager
 from agents import (
     ModelProvider,
@@ -34,7 +35,7 @@ from openai._utils import PropertyInfo
 
 from utils.api_model.usage_stats import add_cached_token_details
 from scripts.model_api_guard import raise_if_fatal
-from utils.api_model.interrupted_stream import ModelOutputInterrupted, StreamJournal
+from utils.api_model.interrupted_stream import ModelOutputInterrupted, StreamJournal, agent_budget_state
 
 from agents.items import ItemHelpers
 from agents.version import __version__
@@ -726,7 +727,8 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                 if not saw_terminal_finish_reason:
                     if reasoning_parts or content_parts:
                         raise ModelOutputInterrupted(
-                            'Model output ended without a finish_reason; not regenerating this turn',
+                            'Model output ended without a finish_reason',
+                            missing_finish_reason=True,
                             reasoning=''.join(reasoning_parts), content=''.join(content_parts),
                             tool_calls=bool(n_tool_call_chunks),
                         )
@@ -1225,6 +1227,7 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
 
     async def get_response(self, *args, **kwargs):
         for i in range(self.retry_times):
+            request_started = monotonic()
             try:
                 model_response = await self.raw_get_response(*args, **kwargs)
                 output_items = model_response.output
@@ -1276,9 +1279,13 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
                 #     )
 
                 return model_response
-            except ModelOutputInterrupted:
-                raise
             except Exception as e:
+                if isinstance(e, (ModelOutputInterrupted, TruncatedStreamError)):
+                    budget = agent_budget_state.get()
+                    if ((isinstance(e, ModelOutputInterrupted) and not e.missing_finish_reason)
+                            or monotonic() - request_started >= 3000
+                            or (budget and budget.get('expired'))):
+                        raise
                 raise_if_fatal(e)
                 error_str = str(e)
                 # Detect various forms of context too long errors
