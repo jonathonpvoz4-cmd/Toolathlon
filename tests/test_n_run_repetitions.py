@@ -116,10 +116,11 @@ async def test_resume_preserves_failed_model_outcomes_per_repetition(tmp_path, m
     calls = []
     async def execute(task, *args, **kwargs):
         calls.append((task, Path(kwargs['dump_path']).name))
+        result(Path(kwargs['dump_path']) / task)
     monkeypatch.setattr(scheduler, '_execute_task', execute)
     await module.execute_repetitions(['task'], 3, 'model', tmp_path, Path('config'), scheduler)
     assert calls == [('finalpool/task', 'run3')]
-    assert ('completed=2/3 passed=0 incorrect=1 unknown=1 execution_failed=1 remaining=0'
+    assert ('completed=3/3 passed=1 incorrect=1 unknown=1 execution_failed=0 remaining=0'
             in capsys.readouterr().out)
 
 
@@ -240,7 +241,7 @@ async def test_repetitions_pass_config_under_task_workspace(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_failed_preprocess_is_reported_failed_and_does_not_advance_repetitions(tmp_path, monkeypatch, capsys):
+async def test_failed_preprocess_is_collected_without_blocking_later_repetitions(tmp_path, monkeypatch, capsys):
     module = driver()
     scheduler = scheduler_class()(None, 1)
     commands = []
@@ -255,10 +256,12 @@ async def test_failed_preprocess_is_reported_failed_and_does_not_advance_repetit
     assert 'FAILED: finalpool/task' in printed
     assert 'Task process exited with code: 1' in printed
     assert 'SUCCESS:' not in printed
-    assert '[Repeat queued 2/3]' not in printed
-    assert 'completed=0/3 passed=0 incorrect=0 unknown=0 execution_failed=1 remaining=2' in printed
-    assert len(commands) == 1
-    assert scheduler.failed_tasks == 1
+    assert '[Repeat queued 2/3]' in printed
+    assert 'completed=0/3 passed=0 incorrect=0 unknown=0 execution_failed=3 remaining=0' in printed
+    assert len(commands) == 6
+    assert all('_retry' not in c for c in commands[:3])
+    assert all('_retry' in c for c in commands[3:])
+    assert scheduler.failed_tasks == 6
     assert scheduler.completed_tasks == 0
 
 

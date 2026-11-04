@@ -134,6 +134,7 @@ active_processes = set()
 class AsyncTaskScheduler:
     def __init__(self, conflict_groups: Optional[List[List[str]]], max_workers: int):
         self.max_workers = max_workers
+        self.defer_task_retries = False
         self.conflict_locks = {}  # Mapping from task name to lock
         self.semaphore = asyncio.Semaphore(max_workers)  # Concurrency limit
 
@@ -344,7 +345,7 @@ class AsyncTaskScheduler:
         from scripts.task_retry import can_retry_api_failure, claim_api_retry
         task_result_dir = Path(dump_path) / tasks_folder / task_name
         # A resumed API failure consumes the same single retry as a live failure.
-        resumed_api_retry = can_retry_api_failure(task_result_dir)
+        resumed_api_retry = not self.defer_task_retries and can_retry_api_failure(task_result_dir)
         if resumed_api_retry:
             claim_api_retry(task_result_dir)
         self._archive_previous_results(dump_path, tasks_folder, task_name)
@@ -420,11 +421,13 @@ class AsyncTaskScheduler:
         try:
             result = (await execute_api_retry() if resumed_api_retry else
                       await guarded_command(command, log_file))
-            if not resumed_api_retry and can_retry_api_failure(task_result_dir):
+            if not self.defer_task_retries and not resumed_api_retry and can_retry_api_failure(task_result_dir):
                 claim_api_retry(task_result_dir)
                 result = await execute_api_retry()
             from scripts.n_run import has_terminal_result
-            if not result['success'] and not has_terminal_result(Path(dump_path) / tasks_folder / task_name):
+            if not result['success'] and not has_terminal_result(
+                    Path(dump_path) / tasks_folder / task_name,
+                    retry_exhausted=self.defer_task_retries and repetition.endswith('_retry')):
                 raise RuntimeError(f"Task process exited with code: {result['returncode']}")
             
             self.completed_tasks += 1

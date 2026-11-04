@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run N task repetitions with one deployment and one shared scheduler.
 
-Different tasks can advance between repetitions independently. Repetitions of
-one task run sequentially, including preprocessing, scoring and cleanup. The
-native task conflict groups and total concurrency apply to every repetition.
+Different tasks advance through normal repetitions independently. After all
+normal attempts finish, retry eligible failures in separate round directories.
+Both stages use the same concurrency limit and native task conflict groups.
 In Hub mode, invoke through scripts/mcphub/run_with_workspace.py once.
 """
 
@@ -18,6 +18,12 @@ import subprocess
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from scripts.task_retry import (
+    claim_deferred_retry, deferred_retry_reason, has_terminal_result, selected_result,
+)
 
 DEFAULT_RESULT_OUTPUT_PATH = "/mnt/djc/dumps_public_service"
 DEFAULT_MAX_WORKERS = 32
@@ -106,39 +112,6 @@ def retain_timeout_result(task_dir: Path) -> None:
             json.dump({'pass': None, 'details': 'Execution budget exhausted; no evaluator result available',
                        'outcome': 'ungraded_timeout'}, stream)
 
-
-def has_terminal_result(task_dir: Path) -> bool:
-    """Keep completed model outcomes, including model/API failures, on resume."""
-    import json
-
-    if (task_dir / 'fatal_model_api.json').exists():
-        return False
-
-    try:
-        status = json.loads((task_dir / 'status.json').read_text())
-        score = json.loads((task_dir / 'eval_res.json').read_text())
-        if status.get('preprocess') != 'done' or not isinstance(score, dict) or 'pass' not in score:
-            return False
-        state = status.get('running')
-        if state == 'done':
-            return isinstance(status.get('evaluation'), bool) and isinstance(score['pass'], bool)
-        if state in ('timeout', 'max_turn_exceeded'):
-            return score['pass'] is None or isinstance(score['pass'], bool)
-        if state == 'fail' and score['pass'] is None:
-            from scripts.task_retry import can_retry_api_failure
-            if can_retry_api_failure(task_dir):
-                return False
-            trajectory = json.loads((task_dir / 'traj_log.json').read_text())
-            # A failed trace is also written when MCP setup fails before the
-            # first interaction. Such an empty trace is not a model outcome.
-            messages = trajectory.get('messages')
-            return (trajectory.get('status') == 'failed'
-                    and isinstance(messages, list) and bool(messages))
-    except (OSError, ValueError, AttributeError):
-        pass
-    return False
-
-
 def select_tasks(task_list=None):
     root = Path(REPO_ROOT)
     all_tasks = [line.strip() for line in (root / 'task_files/all_tasks_full_108.txt').read_text().splitlines()
@@ -167,68 +140,127 @@ def task_config_path(config):
 
 
 async def execute_repetitions(tasks, repetitions, model, output, config, scheduler, max_steps=200):
+    from scripts.model_api_guard import gather_or_cancel
+
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
     task_config = task_config_path(config)
-    for task in tasks:
-        for index in range(1, repetitions + 1):
-            retain_timeout_result(output / f'run{index}' / 'finalpool' / task)
-    pending = {task: [index for index in range(1, repetitions + 1)
-                      if not has_terminal_result(output / f'run{index}' / 'finalpool' / task)]
-               for task in tasks}
-    scheduler.total_tasks = sum(len(indices) for indices in pending.values())
+    scheduler.defer_task_retries = True
     total = len(tasks) * repetitions
-    print(f'Checkpoint: preserving {total - scheduler.total_tasks}/{total} terminal results; '
-          f'executing {scheduler.total_tasks} task attempts.', flush=True)
-    counts = {'passed': 0, 'incorrect': 0, 'unknown': 0, 'execution_failed': 0}
+    scheduler.total_tasks = total
+    manifest = output / 'repeat_results.json'
+    previous = json.loads(manifest.read_text()) if manifest.exists() else {}
+    if manifest.exists() and (not isinstance(previous, dict) or previous.get('schema_version') != 1):
+        raise ValueError('Invalid Toolathlon repetition checkpoint')
+    finished = set(previous.get('normal_finished', []))
+    retry_finished = set()
+    pairs = [(index, task) for index in range(1, repetitions + 1) for task in tasks]
 
-    def outcome(directory):
-        passed = json.loads((directory / 'eval_res.json').read_text()).get('pass')
-        return 'passed' if passed is True else 'incorrect' if passed is False else 'unknown'
+    def original(index, task):
+        return output / f'run{index}' / 'finalpool' / task
 
-    for task in tasks:
-        for index in range(1, repetitions + 1):
-            if index not in pending[task]:
-                counts[outcome(output / f'run{index}' / 'finalpool' / task)] += 1
+    def complete(directory, source):
+        retain_timeout_result(source)
+        return has_terminal_result(source, retry_exhausted=source != directory)
+
+    # Existing failed checkpoints are collected rather than repeating their
+    # normal attempt before the remaining rounds have run.
+    for index, task in pairs:
+        directory = original(index, task)
+        try:
+            status = json.loads((directory / 'status.json').read_text())
+        except (OSError, ValueError):
+            status = {}
+        if (directory / 'fatal_model_api.json').exists():
+            finished.discard(f'run{index}/{task}')
+        if (not (directory / 'fatal_model_api.json').exists()
+                and (status.get('preprocess') in {'fail', 'timeout'}
+                     or (status.get('preprocess') == 'done' and status.get('running') in {'fail', 'done'}))):
+            finished.add(f'run{index}/{task}')
 
     def progress():
+        rows = []
+        counts = dict(passed=0, incorrect=0, unknown=0, execution_failed=0)
+        for index, task in pairs:
+            directory = original(index, task)
+            source = selected_result(directory)
+            terminal = complete(directory, source)
+            if terminal:
+                passed = json.loads((source / 'eval_res.json').read_text()).get('pass')
+                counts['passed' if passed is True else 'incorrect' if passed is False else 'unknown'] += 1
+            elif f'run{index}/{task}' in retry_finished:
+                counts['execution_failed'] += 1
+            rows.append({'task': task, 'repetition': index,
+                         'directory': source.relative_to(output).as_posix(), 'completed': terminal})
+        data = {'schema_version': 1, 'repetitions': repetitions,
+                'normal_finished': sorted(finished), 'results': rows}
+        temporary = manifest.with_suffix('.tmp')
+        temporary.write_text(json.dumps(data, ensure_ascii=False))
+        temporary.replace(manifest)
         completed = counts['passed'] + counts['incorrect'] + counts['unknown']
-        remaining = total - completed - counts['execution_failed']
         print(f'[Repetitions Progress] completed={completed}/{total} '
               f'passed={counts["passed"]} incorrect={counts["incorrect"]} '
               f'unknown={counts["unknown"]} execution_failed={counts["execution_failed"]} '
-              f'remaining={remaining}', flush=True)
+              f'remaining={total - completed - counts["execution_failed"]}', flush=True)
 
     async def report():
         while True:
             await asyncio.sleep(60)
             progress()
 
-    async def chain(task):
-        # Complete task execution, scoring and cleanup before its next attempt.
-        # Other tasks use the same scheduler, semaphore and conflict-group locks.
-        for index in pending[task]:
-            destination = output / f'run{index}'
-            destination.mkdir(parents=True, exist_ok=True)
-            print(f'[Repeat queued {index}/{repetitions}] {task}', flush=True)
-            await scheduler.run_single_task(
-                'finalpool/' + task, 'full', model, 'unified', str(max_steps),
-                timeout=36000, eval_config=str(task_config), dump_path=str(destination),
-                runner='containerized',
-            )
-            retain_timeout_result(destination / 'finalpool' / task)
-            if not has_terminal_result(destination / 'finalpool' / task):
-                counts['execution_failed'] += 1
-                progress()
-                print(f'[Repeat {index}/{repetitions}] {task}: incomplete; '
-                      'remaining repetitions deferred until resume.', flush=True)
-                return
-            counts[outcome(destination / 'finalpool' / task)] += 1
-            progress()
+    async def execute(index, task, retry=False):
+        directory = original(index, task)
+        destination = selected_result(directory) if retry else directory
+        print(f'[{"Retry" if retry else "Repeat queued"} {index}/{repetitions}] {task}', flush=True)
+        await scheduler.run_single_task(
+            'finalpool/' + task, 'full', model, 'unified', str(max_steps),
+            timeout=36000, eval_config=str(task_config), dump_path=str(destination.parent.parent),
+            runner='containerized',
+        )
+        if retry:
+            retry_finished.add(f'run{index}/{task}')
+        else:
+            finished.add(f'run{index}/{task}')
+        progress()
 
     progress()
     reporter = asyncio.create_task(report())
     try:
-        from scripts.model_api_guard import gather_or_cancel
-        await gather_or_cancel(chain(task) for task in tasks)
+        async def normal_chain(task):
+            for index in range(1, repetitions + 1):
+                directory = original(index, task)
+                if (selected_result(directory) != directory or complete(directory, directory)
+                        or f'run{index}/{task}' in finished):
+                    continue
+                await execute(index, task)
+                reason = deferred_retry_reason(directory)
+                if reason:
+                    print(f'[Retry collected {index}/{repetitions}] {task}: {reason}', flush=True)
+
+        await gather_or_cancel(normal_chain(task) for task in tasks)
+        print('[Retry stage] All normal attempts finished; starting collected retries', flush=True)
+
+        # Each task's retries stay sequential. Different tasks share the same
+        # limit, after the normal pool has completely drained.
+        pending = {task: [] for task in tasks}
+        for index, task in pairs:
+            directory = original(index, task)
+            source = selected_result(directory)
+            if source != directory:
+                if not complete(directory, source):
+                    pending[task].append(index)
+                continue
+            reason = deferred_retry_reason(directory)
+            if reason:
+                claim_deferred_retry(directory, reason)
+                pending[task].append(index)
+        progress()
+
+        async def retry_chain(task):
+            for index in pending[task]:
+                await execute(index, task, retry=True)
+
+        await gather_or_cancel(retry_chain(task) for task in tasks)
     finally:
         reporter.cancel()
         await asyncio.gather(reporter, return_exceptions=True)
@@ -239,13 +271,15 @@ def summarize(output, repetitions, config, task_list=None):
     for index in range(1, repetitions + 1):
         directory = output / f'run{index}'
         directory.mkdir(parents=True, exist_ok=True)
+        selected = [selected_result(directory / 'finalpool' / task) for task in select_tasks(task_list)]
         generate_enhanced_stats(str(directory), 'finalpool', str(config),
-                                str(task_list or Path(REPO_ROOT) / 'task_files/all_tasks_full_108.txt'))
+                                str(task_list or Path(REPO_ROOT) / 'task_files/all_tasks_full_108.txt'),
+                                task_result_dirs=selected)
         # Only current task files are included, never archived failed attempts.
         for source, target in [('run.log', 'run_all.log'), ('container.log', 'container_all.log'),
                                ('eval_res.json', 'eval_res_all.jsonl'), ('traj_log.json', 'traj_log_all.jsonl')]:
             with (directory / target).open('w') as stream:
-                for path in sorted((directory / 'finalpool').glob('*/' + source)):
+                for path in sorted(task / source for task in selected if (task / source).is_file()):
                     if path.suffix == '.json':
                         stream.write(json.dumps(json.loads(path.read_text()), ensure_ascii=False) + '\n')
                     else:
@@ -265,8 +299,10 @@ async def run_repetitions(model, output, repetitions, workers, config, task_list
     summarize(output, repetitions, config, task_list)
     rounds = []
     for index in range(1, repetitions + 1):
-        directories = [output / f'run{index}' / 'finalpool' / task for task in tasks]
-        complete = sum(has_terminal_result(path) for path in directories)
+        originals = [output / f'run{index}' / 'finalpool' / task for task in tasks]
+        directories = [selected_result(path) for path in originals]
+        complete = sum(has_terminal_result(path, retry_exhausted=path != original)
+                       for original, path in zip(originals, directories))
         passed = sum(json.loads((path / 'eval_res.json').read_text()).get('pass') is True
                      for path in directories if (path / 'eval_res.json').is_file())
         rounds.append({'repetition': index, 'completed': complete, 'n': len(tasks),
