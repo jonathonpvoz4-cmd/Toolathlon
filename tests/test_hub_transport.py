@@ -240,11 +240,18 @@ def test_manager_keeps_preparation_direct_and_shared_credentials_in_hub(settings
     direct = module.MCPServerManager('/tmp/workspace',str(tmp_path))
     assert direct.hub_settings is None
     assert isinstance(direct.servers['fetch'],module.MCPServerStdio)
-    def never_expand(self,*args):
-        raise AssertionError('shared credentials must remain in Hub')
-    monkeypatch.setattr(module.MCPServerManager,'_process_config_params',never_expand)
+    (tmp_path/'shared.yaml').write_text('name: howtocook\nparams:\n  command: never-expand-shared\n')
+    original_expand = module.MCPServerManager._process_config_params
+    def task_only_expand(self, params):
+        if params.get('command') == 'never-expand-shared':
+            raise AssertionError('shared credentials must remain in Hub')
+        if params.get('command') == 'invalid':
+            raise ValueError('invalid task backend')
+        return original_expand(self, params)
+    monkeypatch.setattr(module.MCPServerManager,'_process_config_params',task_only_expand)
     routed = module.MCPServerManager('/tmp/workspace',str(tmp_path),use_hub=True)
-    assert isinstance(routed.servers['fetch'],module.HubSharedServer)
+    assert isinstance(routed.servers['fetch'],module.HubTaskServer)
+    assert isinstance(routed.servers['howtocook'],module.HubSharedServer)
     (tmp_path/'other.yaml').write_text('name: notion\nparams:\n  command: invalid\n')
     with pytest.raises(ValueError):
         module.MCPServerManager('/tmp/workspace',str(tmp_path),use_hub=True)
@@ -282,3 +289,69 @@ def test_hub_search_derives_url_and_never_falls_back_to_source_key(monkeypatch):
     monkeypatch.setenv('MCP_TOOL_TRANSPORT', 'direct')
     assert resolve_serper_endpoint('https://provider.example/search', 'source-provider-key') == (
         'https://provider.example/search', 'source-provider-key')
+
+
+@pytest.mark.parametrize('selected', [None, 'fetch,howtocook'])
+def test_fetch_remains_task_owned_even_with_an_old_shared_override(settings, monkeypatch, selected):
+    if selected is None:
+        monkeypatch.delenv('MCPHUB_SERVERS', raising=False)
+    else:
+        monkeypatch.setenv('MCPHUB_SERVERS', selected)
+    actual = HubSettings.from_environment()
+    assert 'fetch' not in actual.shared
+    assert 'howtocook' in actual.shared
+
+
+@pytest.mark.asyncio
+async def test_fetch_callback_reads_task_local_http_without_changing_tools(settings):
+    from dataclasses import replace
+    page = web.Application()
+    async def task_page(request):
+        return web.Response(text='task-local meeting availability')
+    page.router.add_get('/task-page', task_page)
+    page_runner = web.AppRunner(page)
+    await page_runner.setup()
+    await web.TCPSite(page_runner, '127.0.0.1', 0).start()
+    page_url = f'http://127.0.0.1:{page_runner.addresses[0][1]}/task-page'
+    class FetchBackend(Backend):
+        @property
+        def name(self): return 'fetch'
+        async def list_tools(self):
+            return [Tool(name=name, inputSchema={'type': 'object', 'properties': {'url': {'type': 'string'}}, 'required': ['url']})
+                    for name in ('fetch_html', 'fetch_markdown', 'fetch_txt', 'fetch_json')]
+        async def call_tool(self, tool_name, arguments):
+            assert tool_name == 'fetch_txt'
+            async with httpx.AsyncClient() as http:
+                response = await http.get(arguments['url'])
+            return CallToolResult(content=[TextContent(type='text', text=response.text)], isError=False)
+    leases = {}
+    async def register(request):
+        leases['fetch'] = await request.json()
+        assert leases['fetch']['server'] == 'fetch'
+        return web.json_response({'success': True, 'data': {'id': 'fetch', 'token': 'lease-key', 'path': '/gateway/v1/tasks/fetch'}})
+    async def dispatch(request):
+        body = leases['fetch']
+        async with httpx.AsyncClient() as http:
+            response = await http.post(body['url']+'/'+request.match_info['operation'], headers={'Authorization': 'Bearer '+body['token']}, json=await request.json())
+        return web.json_response(response.json(), status=response.status_code)
+    async def remove(request):
+        leases.clear()
+        return web.json_response({'success': True})
+    app = web.Application()
+    app.router.add_post('/api/task-connections', register)
+    app.router.add_post('/gateway/v1/tasks/fetch/{operation}', dispatch)
+    app.router.add_delete('/api/task-connections/fetch', remove)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, '127.0.0.1', 0).start()
+    config = replace(settings, root=f'http://127.0.0.1:{runner.addresses[0][1]}')
+    backend = FetchBackend(''); bridge = TaskBridge(config)
+    try:
+        async with HubTaskServer('fetch', backend, bridge, {'client_session_timeout_seconds': 100}) as server:
+            assert await server.list_tools() == await backend.list_tools()
+            result = await server.call_tool('fetch_txt', {'url': page_url})
+            assert result.content[0].text == 'task-local meeting availability'
+        assert not leases and not backend.open and bridge.runner is None
+    finally:
+        await runner.cleanup()
+        await page_runner.cleanup()

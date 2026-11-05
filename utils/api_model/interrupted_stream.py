@@ -11,8 +11,9 @@ agent_budget_state = ContextVar('toolathlon_agent_budget_state', default=None)
 
 
 class ModelOutputInterrupted(Exception):
-    def __init__(self, reason, *, reasoning='', content='', tool_calls=False):
+    def __init__(self, reason, *, reasoning='', content='', tool_calls=False, missing_finish_reason=False):
         super().__init__(reason)
+        self.missing_finish_reason = missing_finish_reason
         self.partial_output = {
             'reasoning_content': reasoning, 'content': content,
             'incomplete_tool_calls': tool_calls, 'interrupted': True,

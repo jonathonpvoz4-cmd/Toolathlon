@@ -59,7 +59,7 @@ if [[ ! "$task_dir_arg" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || \
 fi
 
 task_instance_id="$taskname"
-if [ "${TOOLATHLON_REPETITIONS:-1}" -gt 1 ]; then
+if [ "${TOOLATHLON_REPETITIONS:-1}" -gt 1 ] || [[ "$(basename "$dump_path")" =~ ^run[0-9]+_retry$ ]]; then
     task_instance_id="${taskname}__$(basename "$dump_path")"
 fi
 export MCPHUB_TASK_ID="$taskdomain/$task_instance_id"

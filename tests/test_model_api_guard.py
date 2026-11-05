@@ -69,10 +69,13 @@ async def test_real_retry_method_stops_immediately_only_for_fatal_errors(tmp_pat
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
     method = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'get_response')
     node = ast.ClassDef(name='Retry', bases=[ast.Name(id='Base', ctx=ast.Load())], keywords=[], body=[method], decorator_list=[])
-    from utils.api_model.interrupted_stream import ModelOutputInterrupted
+    from utils.api_model.interrupted_stream import ModelOutputInterrupted, agent_budget_state
+    from time import monotonic
+    truncated = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TruncatedStreamError")
     namespace = {'Base': Base, 'asyncio': asyncio, 'raise_if_fatal': raise_if_fatal,
-                 'ModelOutputInterrupted': ModelOutputInterrupted}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), '<retry>', 'exec'), namespace)
+                 'ModelOutputInterrupted': ModelOutputInterrupted, 'agent_budget_state': agent_budget_state,
+                 'monotonic': monotonic}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[truncated, node], type_ignores=[])), '<retry>', 'exec'), namespace)
     model = namespace['Retry']()
     model.retry_times, model.retry_delay, model.debug = 10, 0, False
     marker = tmp_path/MARKER
