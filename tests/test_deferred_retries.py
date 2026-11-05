@@ -175,6 +175,35 @@ def test_model_outcomes_never_enter_deferred_retry(tmp_path, state, passed):
     assert deferred_retry_reason(tmp_path) is None
 
 
+@pytest.mark.asyncio
+async def test_resume_retries_missing_grade_after_max_turns_once_in_separate_directory(tmp_path, monkeypatch):
+    module = driver()
+    directory = tmp_path / 'run1/finalpool/task'
+    result(directory, None, 'max_turn_exceeded')
+    (directory / 'eval_res.json').unlink()
+    (directory / 'run.log').write_text('artifact guard error: failed to install certifi')
+    (tmp_path / 'repeat_results.json').write_text(json.dumps({
+        'schema_version': 1, 'repetitions': 1, 'normal_finished': ['run1/task'], 'results': [],
+    }))
+    assert not has_terminal_result(directory)
+    assert deferred_retry_reason(directory) == 'environment_or_evaluation_incomplete'
+    scheduler = scheduler_class()(None, 1)
+    calls = []
+    async def execute(command, log_file, **kwargs):
+        destination = Path(log_file).parent
+        calls.append(destination)
+        result(destination, None, 'max_turn_exceeded')
+        return {'success': False, 'returncode': 1}
+    monkeypatch.setitem(scheduler._execute_task.__globals__, 'run_command_async', execute)
+    for _ in range(2):
+        await module.execute_repetitions(['task'], 1, 'model', tmp_path, Path('config.json'), scheduler)
+    assert calls == [tmp_path / 'run1_retry/finalpool/task']
+    assert not (directory / 'eval_res.json').exists(), 'preserve the original failure evidence'
+    row = json.loads((tmp_path / 'repeat_results.json').read_text())['results'][0]
+    assert row['completed'] is True
+    assert row['directory'] == 'run1_retry/finalpool/task'
+
+
 def test_fatal_failure_is_not_automatically_retried(tmp_path):
     api_failure(tmp_path)
     (tmp_path / 'fatal_model_api.json').write_text('{"reason":"billing_exhausted"}')

@@ -106,6 +106,6 @@ def deferred_retry_reason(directory):
     except (OSError, ValueError):
         status = {}
     if (status.get('preprocess') == 'cancelled'
-            or status.get('running') in {'cancelled', 'timeout', 'max_turn_exceeded'}):
+            or status.get('running') in {'cancelled', 'timeout'}):
         return None
     return 'environment_or_evaluation_incomplete'

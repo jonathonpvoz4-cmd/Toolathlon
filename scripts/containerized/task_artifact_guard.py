@@ -209,9 +209,8 @@ class ContainerRuntimeClient:
             [
                 "exec",
                 self.container,
-                "uv",
-                "run",
-                "python",
+                "/usr/bin/python3",
+                "-I",
                 "-c",
                 _INSPECT_SCRIPT,
                 task_path,
