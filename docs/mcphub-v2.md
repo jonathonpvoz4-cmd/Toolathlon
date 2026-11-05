@@ -26,7 +26,9 @@ uv run python scripts/mcphub/export_registry.py --output /home/lny/mcp-buddle/to
 
 构建依赖 npm、uv、Git 和 Python 3.12。工作目录默认位于 `~/.local/share/toolathlon-buddle-build`，不进入仓库，也不作为运行依赖。MCPB 包包含独立运行文件，不依赖 Toolathlon、Atlas 或构建目录。Python 包包含 Linux x86_64 Python；执行服务容器需提供 Node.js 和兼容的 Linux 系统库。
 
-在网页将 8 个 MCPB 导入 `toolathlon` 空间；将 `任务连接.json` 作为 JSON 导入。`可选任务连接.json` 包含当前 finalpool 未引用的 `notion_official` 和 `time`，按需导入。勿将 Toolathlon 的 fetch、google_map、notion 替换成 Atlas 的同类包；二者实现和工具定义可能不同。
+fetch 由任务容器启动并通过 Hub 任务连接调用，保留任务本地 HTTP 访问；`fetch.mcpb` 仅用于另行部署通用公网抓取，不作为 Toolathlon 常驻资源。
+
+在网页将 7 个常驻 MCPB 导入 `toolathlon` 空间；将 `任务连接.json` 作为 JSON 导入。`可选任务连接.json` 包含当前 finalpool 未引用的 `notion_official` 和 `time`，按需导入。勿将 Toolathlon 的 fetch、google_map、notion 替换成 Atlas 的同类包；二者实现和工具定义可能不同。
 
 创建调用分组，授权 `toolathlon` 空间中要用的服务器及默认任务连接；同时授权公共 `serper`。复制组 key 到本地 `.env.mcphub` 的 `MCPHUB_TOKEN`。公共 Serper 已配置的上游 key 保留在 Hub；此处只填 Hub 调用 key。
 
@@ -56,7 +58,7 @@ python3 scripts/mcphub/run_with_workspace.py -- python3 scripts/n_run.py --N 1 -
 
 `n_run.py` 启动时验证 Notion 授权能刷新并确认回存 Hub，部署一次原应用；随后共用一个账号租约、一个总并发池执行 N 次评测。同题依次执行，每次仍在 preprocess 中重置题目数据，不同题可交错推进。缺少或明确失效的授权才重新登录，网络错误保留授权并停止启动。单题脚本不会替你执行全部部署或整轮授权预检。适配已让 n_run 自己调用 sudo 时保留 Hub/Serper 变量名，密钥值不进入命令日志。若手动在 shell 前加 sudo，也须显式保留相应路由变量，否则 sudo 会清空它们、回到 direct。
 
-空间服务已拆分：公共 Serper 留在 Hub；8 个常驻包上传到 `toolathlon` 空间后由 `mcphub-v2-toolathlon` 执行；Atlas 常驻 MCP 由 `mcphub-v2-atlas` 执行。Hub 仍是唯一客户端入口，并集中管理 key、目标权限、工具限速和日志。按任务连接仍返回原任务容器，K8s/Canvas 等原部署流程不变。MCPB 不需要因本次拆容器重新打包。
+空间服务已拆分：公共 Serper 留在 Hub；7 个常驻包上传到 `toolathlon` 空间后由 `mcphub-v2-toolathlon` 执行；Atlas 常驻 MCP 由 `mcphub-v2-atlas` 执行。Hub 仍是唯一客户端入口，并集中管理 key、目标权限、工具限速和日志。按任务连接仍返回原任务容器，K8s/Canvas 等原部署流程不变。MCPB 不需要因本次拆容器重新打包。
 
 账号统一管理与原脚本的启动方式见 [工作区账号配置](mcphub-workspaces.md)。Hub 模式运行预处理、模型和评分时必须来自同一次工作区运行。
 
@@ -113,14 +115,14 @@ Hugging Face、W&B、Google（Calendar/Forms/Sheets/Cloud）和 Snowflake 的预
 声明允许的 CDN/对象存储请求同样经过 Hub，不向存储域名注入账号 key。
 未声明的认证服务地址会报错，不能悄悄退回直连；自定义服务地址需先扩展注册声明。
 
-此改动保留 8 个常驻 MCP 和原按任务 MCP 的架构，任务回调、原服务部署、重置和
+此改动保留 7 个常驻 MCP 和原按任务 MCP 的架构，任务回调、原服务部署、重置和
 本地 Canvas/Poste/Woo/K8s 测试数据不迁移。任务 MCP 仍临时领取本轮凭据；
 并非把所有 task MCP 内部网络请求再次经过此 HTTP 网关。原 Notion 自动授权脚本不改。
 账号存储和临时目录隔离沿用现有实现，不新增一个 MCP 容器。
 
 部署：重建 Hub v2 和 Toolathlon 运行镜像；将重新生成的任务连接 JSON 中
 `workspaceSchema.http` 合并到现有同名服务器，保留原账号、命令、目标和限速。
-无需重新打包或导入 8 个 MCPB。修改后应先做真实账号单任务验收，再跑整轮；
+无需重新打包或导入 7 个常驻 MCPB。修改后应先做真实账号单任务验收，再跑整轮；
 本地协议/SDK测试不能证明远端账号授权和服务额度都正常。
 当前 GitHub 注册若未设置调用限速，新请求也不会自动产生一个限速值；
 HTTP 请求与工具调用共享该 MCP 已配置的调度策略，不解决跨注册同 key 的统一额度。

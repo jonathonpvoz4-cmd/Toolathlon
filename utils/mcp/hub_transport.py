@@ -24,7 +24,7 @@ from agents.mcp import MCPServer, MCPServerStreamableHttp
 from mcp.types import CallToolResult, Tool
 
 SHARED_SERVERS = frozenset({
-    "rail_12306", "fetch", "google_map", "howtocook", "scholarly",
+    "rail_12306", "google_map", "howtocook", "scholarly",
     "yahoo-finance", "youtube", "youtube-transcript",
 })
 
@@ -58,6 +58,9 @@ class HubSettings:
             raise ValueError("Invalid MCPHUB_CATALOG")
         selected = os.getenv("MCPHUB_SERVERS")
         shared = SHARED_SERVERS if selected is None else frozenset(n.strip() for n in selected.split(",") if n.strip())
+        # Fetch may read a task-local HTTP server (meeting-assign: localhost:31137).
+        # An older explicit shared-server list must not bypass task isolation.
+        shared = shared - {"fetch"}
         if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", n) for n in shared):
             raise ValueError("Invalid MCPHUB_SERVERS")
         target = os.getenv("MCPHUB_TARGET", "").strip()
