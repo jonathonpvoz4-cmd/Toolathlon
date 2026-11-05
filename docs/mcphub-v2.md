@@ -48,7 +48,7 @@ python3 scripts/mcphub/run_with_workspace.py -- python3 scripts/n_run.py --N 1 -
 
 任务服务先由 Toolathlon 按原配置启动，再将工具请求经 Hub 返回该任务服务。导入 JSON 仅建立可授权的任务资源，不会在 Hub 启动相同进程，也不替代原镜像、部署服务或启动脚本。任务结束撤销租约、关闭回调并回收本地服务；Hub 模式失败会报错，不会悄悄回退直连。
 
-任务导入配置使用 `timeout: 0`，由原客户端及 MCP 自身超时控制，不另加 Hub 150 秒截止；`maxBufferSize: 0` 不加额外响应大小限制。租约仍每 120 秒续期，有效期 300 秒，撤销、过期或客户端断开均取消转发。Hub 未修改的 Atlas 资源仍使用原默认策略。Hub 通用 JSON 请求体限制仍适用（默认 1 MiB，可在 Hub 路由配置调整）；超大工具入参需单独核对，不宣称任意负载完全等同直连。
+任务导入配置使用 `timeout: 0`，不另加 Hub 150 秒截止；Hub 模式的会话与代理读等待由任务取消和整题总时限控制，不复用 direct 模式的短读超时；`maxBufferSize: 0` 不加额外响应大小限制。租约仍每 120 秒续期，有效期 300 秒，撤销、过期或客户端断开均取消转发。Hub 未修改的 Atlas 资源仍使用原默认策略。Hub 通用 JSON 请求体限制仍适用（默认 1 MiB，可在 Hub 路由配置调整）；超大工具入参需单独核对，不宣称任意负载完全等同直连。
 
 恢复 direct：`export MCP_TOOL_TRANSPORT=direct`。Serper 路由单独控制；需要恢复它的直连时再 `unset SERPER_API_URL SERPER_API_KEY`。
 
@@ -162,3 +162,12 @@ Hub 中 GitHub 注册需声明 `api`、`git`、`raw`、`uploads` 四个 HTTPS �
 
 升级后应重新启动 workspace 终端，确保 run 快照包含新适配代码。
 Google Maps 与 YouTube 的打包声明同时支持按账号保存 API Key 和启动配置。
+
+
+## Hub 模式的等待与取消
+
+Direct 模式仍使用各 MCP YAML 的 `client_session_timeout_seconds`。Hub 模式包含账号队列、Relay 队列、任务回调与响应传输，因此不再将原 10/50/100 秒同时用作多层读截止：本地任务 MCP 会话、Hub HTTP、GitHub 本地代理及已映射的 SDK 请求允许等待；没有增加自动重试，不重放写操作。
+
+支持分离超时的 HTTPX/requests 链路中，建立连接及连接池等待保留 15 秒上限；注册、续租和工具发现使用独立的 15 秒控制请求上限；本地 MCP 初次启动最多 300 秒。常驻流式 MCP 的空闲窗口为 10 小时，匹配现有 `scripts/run_parallel.sh` 的整题 36000 秒总上限。整题总时限仍包括预处理、运行和评分，没有修改。取消任务、撤销连接或账号释放仍关闭等待中的连接并向下游取消。
+
+这些改动会让 Hub 模式在真实限流、排队或上游变慢时比 direct 模式等待更久；不代表保证上游成功。httplib2 仅支持统一 socket 超时，其映射到 Hub 的连接不再设置该时限，由整题总时限控制。MCP 程序自身的 HTTP/浏览器超时、明确的 gRPC 请求截止、Hub 管理员配置的服务限制和 Relay 总预算仍有效。尤其 Relay 返回明确超时后不会在客户端隐式重试。不要把等待更久当作与 direct 完全相同的时间语义。
