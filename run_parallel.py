@@ -537,7 +537,7 @@ def filter_tasks_with_existing_results(all_task_dir_args: List[str], dump_path: 
     """
     Filter out tasks that already have valid results.
     Prefer status.json if exists; fallback to original logic if not.
-    Exclude tasks that timed out or exceeded max turns (considered completed).
+    Budget-exhausted tasks are complete only with a terminal result checkpoint.
     Returns: (task_to_execute_list, completed_task_list)
     """
     tasks_to_execute = []
@@ -563,12 +563,14 @@ def filter_tasks_with_existing_results(all_task_dir_args: List[str], dump_path: 
                     status_data = json.load(f)
                 running_status = status_data.get('running', None)
                 preprocess_status = status_data.get('preprocess', None)
-                if running_status in ['timeout', 'max_turn_exceeded'] and preprocess_status == 'done':
+                from scripts.task_retry import has_terminal_result
+                if running_status in ['timeout', 'max_turn_exceeded'] and preprocess_status == 'done' and has_terminal_result(Path(task_dir)):
                     tasks_already_completed.append(task_dir_arg)
                     continue
                 if (status_data.get('preprocess') == 'done' and
                     running_status == 'done' and
-                    status_data.get('evaluation') is not None):
+                    status_data.get('evaluation') is not None and
+                    has_terminal_result(Path(task_dir))):
                     tasks_already_completed.append(task_dir_arg)
                     continue
                 else:
@@ -581,22 +583,25 @@ def filter_tasks_with_existing_results(all_task_dir_args: List[str], dump_path: 
         eval_res_path = os.path.join(task_dir, "eval_res.json")
         traj_log_path = os.path.join(task_dir, "traj_log.json")
         run_log_path = os.path.join(task_dir, "run.log")
-
-        # Check for max turn exceeded using run.log
-        if os.path.exists(run_log_path):
-            try:
-                with open(run_log_path, 'r') as f:
-                    run_log_content = f.read()
-                if "raise MaxTurnsExceeded(" in run_log_content:
-                    tasks_already_completed.append(task_dir_arg)
-                    continue
-            except:
-                pass
-
         # Require eval_res.json
         if not os.path.exists(eval_res_path):
             tasks_to_execute.append(task_dir_arg)
             continue
+
+        # Legacy budget-exhausted runs may lack status.json, but a log marker
+        # can only establish completion when a valid score checkpoint exists.
+        if os.path.exists(run_log_path):
+            try:
+                with open(eval_res_path) as f:
+                    score = json.load(f)
+                with open(run_log_path) as f:
+                    exceeded = "raise MaxTurnsExceeded(" in f.read()
+                if (exceeded and isinstance(score, dict) and 'pass' in score
+                        and (score['pass'] is None or type(score['pass']) is bool)):
+                    tasks_already_completed.append(task_dir_arg)
+                    continue
+            except (OSError, ValueError):
+                pass
 
         # Require valid traj_log.json (status must be "success")
         if os.path.exists(traj_log_path):

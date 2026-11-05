@@ -175,7 +175,7 @@ async def execute_repetitions(tasks, repetitions, model, output, config, schedul
             finished.discard(f'run{index}/{task}')
         if (not (directory / 'fatal_model_api.json').exists()
                 and (status.get('preprocess') in {'fail', 'timeout'}
-                     or (status.get('preprocess') == 'done' and status.get('running') in {'fail', 'done'}))):
+                     or (status.get('preprocess') == 'done' and status.get('running') in {'fail', 'done', 'max_turn_exceeded'}))):
             finished.add(f'run{index}/{task}')
 
     def progress():
