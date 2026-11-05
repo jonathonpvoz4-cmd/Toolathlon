@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import requests as direct_requests
+from utils.mcp.hub_timeouts import hub_requests_timeout
 
 from utils.mcp.workspace_credentials import CredentialError, WorkspaceClient
 
@@ -55,6 +56,7 @@ class GithubRequests:
         if kwargs.get('cookies'):
             raise CredentialError('Cookies are not supported for GitHub Hub requests')
         # Upstream redirects must not carry Hub credentials to another origin.
+        kwargs['timeout'] = hub_requests_timeout()
         kwargs['allow_redirects'] = False
         headers['X-MCPHub-Stage'] = os.getenv('MCPHUB_STAGE', 'external')
         # Account-wide retry/backoff lives in Hub; do not multiply retries per task.
@@ -104,6 +106,7 @@ class NotionRequests:
         headers.update({'Authorization': 'Bearer ' + client.key, 'X-MCPHub-Run-Token': client.token})
         if os.getenv('MCPHUB_TASK_ID'):
             headers['X-MCPHub-Task-Id'] = os.environ['MCPHUB_TASK_ID']
+        kwargs['timeout'] = hub_requests_timeout()
         kwargs['allow_redirects'] = False
         return direct_requests.request(method, target, headers=headers, **kwargs)
 
@@ -131,6 +134,7 @@ class AccountHTTPAdapter(direct_requests.adapters.HTTPAdapter):
         mapped.headers.update({'Authorization': 'Bearer ' + client.key, 'X-MCPHub-Run-Token': client.token})
         if os.getenv('MCPHUB_TASK_ID'):
             mapped.headers['X-MCPHub-Task-Id'] = os.environ['MCPHUB_TASK_ID']
+        kwargs['timeout'] = hub_requests_timeout()
         kwargs['proxies'] = {}
         response = super().send(mapped, **kwargs)
         response.request = request
@@ -152,6 +156,7 @@ class AssetHTTPAdapter(direct_requests.adapters.HTTPAdapter):
             raise CredentialError('SDK storage origin has no authorized Hub binding')
         mapped = request.copy()
         mapped.url, mapped.headers = selected
+        kwargs['timeout'] = hub_requests_timeout()
         kwargs['proxies'] = {}
         response = super().send(mapped, **kwargs)
         response.request, response.url = request, request.url
