@@ -12,13 +12,15 @@ import socket
 import uuid
 from pathlib import Path
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Any
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
 from urllib.parse import quote, urlsplit
 
 import httpx
+from utils.mcp.hub_timeouts import (
+    hub_http_timeout, HUB_CONTROL_TIMEOUT_SECONDS, HUB_STARTUP_TIMEOUT_SECONDS, HUB_STREAM_IDLE_TIMEOUT,
+)
 from aiohttp import web
 from agents.mcp import MCPServer, MCPServerStreamableHttp
 from mcp.types import CallToolResult, Tool
@@ -93,18 +95,23 @@ class HubSharedServer(MCPServerStreamableHttp):
         headers = settings.headers
         if settings.target:
             headers["X-MCPHub-Target"] = settings.target
-        timeout = native_timeout(config)
+        native_timeout(config)  # Validate configuration without reusing its direct read deadline.
         super().__init__(
             name=name,
             params={"url": settings.mcp_url(name), "headers": headers,
-                    "sse_read_timeout": timedelta(seconds=timeout)},
+                    "sse_read_timeout": HUB_STREAM_IDLE_TIMEOUT},
             cache_tools_list=config.get("cache_tools_list", True),
-            client_session_timeout_seconds=timeout,
+            client_session_timeout_seconds=None,
         )
         self._hub_prefix = name + settings.separator
 
+    async def connect(self):
+        async with asyncio.timeout(HUB_STARTUP_TIMEOUT_SECONDS):
+            await super().connect()
+
     async def list_tools(self) -> list[Tool]:
-        tools = await super().list_tools()
+        async with asyncio.timeout(HUB_CONTROL_TIMEOUT_SECONDS):
+            tools = await super().list_tools()
         if any(not t.name.startswith(self._hub_prefix) for t in tools):
             raise RuntimeError(f"Hub tool prefix mismatch for {self.name}")
         # The existing harness adds server_name exactly once after this step.
@@ -254,11 +261,11 @@ class HubTaskServer(MCPServer):
     async def connect(self):
         self.failed = False
         self.tools = None
-        self.http = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
+        self.http = httpx.AsyncClient(timeout=hub_http_timeout(), follow_redirects=False)
         try:
             if self.name == 'github':
                 from utils.mcp.hub_github import GithubAPIProxy
-                self.github_proxy = await GithubAPIProxy(self.settings, self.timeout).start()
+                self.github_proxy = await GithubAPIProxy(self.settings, None).start()
                 self.backend.params.env = {**(self.backend.params.env or {}), **self.github_proxy.environment}
             if self.name in {'arxiv_local', 'arxiv-latex'}:
                 key = f'{self.settings.catalog}::{self.name}' if self.settings.catalog else self.name
@@ -281,9 +288,11 @@ class HubTaskServer(MCPServer):
                         **previous, **env, 'MCPHUB_RELAY_ADAPTER': 'fetch-v1',
                         'PYTHONPATH': adapter+(os.pathsep+previous['PYTHONPATH'] if previous.get('PYTHONPATH') else ''),
                     }
-            await self.backend.__aenter__()
+            async with asyncio.timeout(HUB_STARTUP_TIMEOUT_SECONDS):
+                await self.backend.__aenter__()
             self.entered = True
-            tools = await self.backend.list_tools()
+            async with asyncio.timeout(HUB_CONTROL_TIMEOUT_SECONDS):
+                tools = await self.backend.list_tools()
             self.binding, callback_token, url = await self.bridge.bind(self.name, self.backend, tools)
             response = await self.http.post(self.settings.root + '/api/task-connections',
                 headers=self.settings.headers, json={'server': self.name, 'catalog': self.settings.catalog,
@@ -347,13 +356,15 @@ class HubTaskServer(MCPServer):
             raise RuntimeError('Hub task connection unavailable')
         try:
             response = await self.http.post(self.settings.root + self.connection['path'] + '/' + operation,
-                headers={'Authorization': 'Bearer ' + self.connection['token']}, json=body)
+                headers={'Authorization': 'Bearer ' + self.connection['token']}, json=body,
+                timeout=hub_http_timeout() if operation == 'call-tool' else HUB_CONTROL_TIMEOUT_SECONDS)
         except httpx.TimeoutException as error:
             # HTTPX timeouts can have an empty message. Do not include the URL,
             # lease token or request payload, and never replay a possibly executed tool.
             raise RuntimeError(
                 f'Hub task request timed out for {self.name} during {operation} '
-                f'({type(error).__name__}; configured timeout {self.timeout:g}s)'
+                f'({type(error).__name__}; connection/control limit {HUB_CONTROL_TIMEOUT_SECONDS:g}s; '
+                'tool wait is governed by task cancellation)'
             ) from None
         if response.status_code != 200:
             raise RuntimeError(f'Hub task request failed for {self.name} (HTTP {response.status_code})')

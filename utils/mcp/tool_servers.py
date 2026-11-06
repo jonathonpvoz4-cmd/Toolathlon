@@ -98,7 +98,11 @@ class MCPServerManager:
             'cache_tools_list': config.get('cache_tools_list', True)
         }
         
-        if timeout := config.get('client_session_timeout_seconds'):
+        if self.hub_settings:
+            # Hub admission/HTTP proxy waits occur inside the MCP tool call. The
+            # harness task deadline and cancellation own the end-to-end budget.
+            kwargs['client_session_timeout_seconds'] = None
+        elif timeout := config.get('client_session_timeout_seconds'):
             kwargs['client_session_timeout_seconds'] = timeout
         
         if server_type == 'stdio':
