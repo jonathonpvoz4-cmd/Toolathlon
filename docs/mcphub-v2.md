@@ -64,6 +64,8 @@ python3 scripts/mcphub/run_with_workspace.py -- python3 scripts/n_run.py --N 1 -
 
 
 SMTP 就绪检查会等待服务端欢迎消息再发送 NOOP/QUIT，避免触发 Poste 的 early_talker 保护。
+部署时将邮件容器的实际网桥网关精确加入 Poste guard 白名单，并清除该网关的自动封禁计数，
+避免重复健康检查被计为无效邮件会话；其他来源的防护规则保持不变。
 Poste 部署脚本保留原私网白名单，并自动加入邮件容器实际网络的网关地址，
 适配不同 Docker/Podman 网桥；任务容器与 Poste 同机时无需填写额外地址，与 Hub 所在机器无关。
 若平台将任务与 Poste 分置不同机器，可在部署邮件服务前设置
@@ -165,6 +167,10 @@ Google Maps 与 YouTube 的打包声明同时支持按账号保存 API Key 和�
 
 
 ## Hub 模式的等待与取消
+
+基础设施部署会验证 WooCommerce 插件及网络激活状态、配置商店数量和 `wc/v3` REST 命名空间。插件安装最多尝试三次；仍失败时返回部署失败，由外层部署流程处理，不进入任务执行。
+
+续跑保留已有评分的模型时限/步数耗尽结果。步数耗尽但没有有效评分检查点时，按环境或评分未完成收集，在 `runN_retry` 中执行一次独立重试，原始目录保留；不把日志中的步数耗尽标志代替评分文件。评分产物保护器的目录检查使用系统 Python 标准库，不触发任务虚拟环境依赖同步。
 
 Direct 模式仍使用各 MCP YAML 的 `client_session_timeout_seconds`。Hub 模式包含账号队列、Relay 队列、任务回调与响应传输，因此不再将原 10/50/100 秒同时用作多层读截止：本地任务 MCP 会话、Hub HTTP、GitHub 本地代理及已映射的 SDK 请求允许等待；没有增加自动重试，不重放写操作。
 

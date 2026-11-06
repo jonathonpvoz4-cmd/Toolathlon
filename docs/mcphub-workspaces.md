@@ -148,6 +148,8 @@ Snowflake 角色/Warehouse 等输入旁显示模板默认值；database/schema �
 
 
 SMTP 就绪检查会等待服务端欢迎消息再发送 NOOP/QUIT，避免触发 Poste 的 early_talker 保护。
+部署时将邮件容器的实际网桥网关精确加入 Poste guard 白名单，并清除该网关的自动封禁计数，
+避免重复健康检查被计为无效邮件会话；其他来源的防护规则保持不变。
 基础服务已启动而仅需检查时，可在同一账号运行终端执行：
 
 ```bash
