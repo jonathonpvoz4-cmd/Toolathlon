@@ -64,6 +64,8 @@ python3 scripts/mcphub/run_with_workspace.py -- python3 scripts/n_run.py --N 1 -
 
 
 SMTP 就绪检查会等待服务端欢迎消息再发送 NOOP/QUIT，避免触发 Poste 的 early_talker 保护。
+部署时将邮件容器的实际网桥网关精确加入 Poste guard 白名单，并清除该网关的自动封禁计数，
+避免重复健康检查被计为无效邮件会话；其他来源的防护规则保持不变。
 Poste 部署脚本保留原私网白名单，并自动加入邮件容器实际网络的网关地址，
 适配不同 Docker/Podman 网桥；任务容器与 Poste 同机时无需填写额外地址，与 Hub 所在机器无关。
 若平台将任务与 Poste 分置不同机器，可在部署邮件服务前设置

@@ -38,3 +38,26 @@ def test_invalid_or_open_relay_sources_are_rejected(extra):
 
 def test_host_network_or_empty_inspect_does_not_guess_a_bridge():
     assert module.relay_sources({'NetworkSettings': {'Networks': {}}}) == list(module.DEFAULT_SOURCES)
+
+
+def test_guard_trust_is_limited_to_exact_gateways_and_clears_only_their_bans(monkeypatch):
+    calls = []
+    monkeypatch.setattr(module.subprocess, 'run', lambda args, **kwargs: calls.append(args))
+    inspected = {'NetworkSettings': {'Networks': {
+        'a': {'Gateway': '172.17.0.1', 'IPv6Gateway': 'fd00::123'},
+    }}}
+    module.trust_gateways('docker', 'poste', inspected)
+    assert calls[0][:5] == ['docker', 'exec', 'poste', 'php', '-r']
+    assert module.json.loads(calls[0][-1]) == ['172.17.0.1/32', 'fd00::123/128']
+    assert calls[1] == ['docker', 'exec', 'poste', 'redis-cli', '-s', '/var/run/redis/redis.sock',
+                        'DEL', 'guard|172.17.0.1/32', 'bbc|172.17.0.1/32',
+                        'guard|fd00::/56', 'bbc|fd00::/56']
+
+
+def test_guard_configuration_failure_stops_before_clearing_bans(monkeypatch):
+    def fail(*args, **kwargs):
+        raise module.subprocess.CalledProcessError(1, args[0])
+    monkeypatch.setattr(module.subprocess, 'run', fail)
+    with pytest.raises(module.subprocess.CalledProcessError):
+        module.trust_gateways('docker', 'poste', {
+            'NetworkSettings': {'Networks': {'bridge': {'Gateway': '172.17.0.1'}}}})
