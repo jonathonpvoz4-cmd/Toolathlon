@@ -188,7 +188,7 @@ poste_smtp_ready_at() {  # arg: port
 }
 
 woo_ready() {
-    uv run python -m utils.general.service_readiness woocommerce --port "$WOO_PORT" --timeout 5 >/dev/null 2>&1
+    uv run python -m utils.general.service_readiness woocommerce --host localhost --port "$WOO_PORT" --timeout 5 >/dev/null 2>&1
 }
 kind_ready() {
     $CTR exec "$KIND_CLUSTER_NAME" \

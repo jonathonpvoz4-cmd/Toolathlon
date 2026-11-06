@@ -67,3 +67,38 @@ def test_wordpress_http_success_is_not_woocommerce_readiness():
         server.shutdown()
         server.server_close()
         thread.join(2)
+
+
+def test_woocommerce_probe_uses_the_deployed_canonical_hostname():
+    from pathlib import Path
+    source = (Path(__file__).resolve().parents[1] / 'global_preparation/deploy_containers.sh').read_text()
+    command = source.split('woo_ready() {', 1)[1].split('}', 1)[0]
+    assert '--host localhost' in command
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.headers['Host'].startswith('127.0.0.1:'):
+                self.send_response(302)
+                self.send_header('Location', f'http://localhost:{self.server.server_port}/')
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            if self.path == '/wp-json/':
+                self.wfile.write(json.dumps({'namespaces': ['wc/v3']}).encode())
+            else:
+                self.wfile.write(b'<html>WordPress home</html>')
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        assert not woocommerce_ready('127.0.0.1', server.server_port)
+        assert woocommerce_ready('localhost', server.server_port)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
