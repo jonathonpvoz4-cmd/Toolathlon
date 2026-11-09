@@ -86,6 +86,60 @@ class ModelStreamingTests(unittest.IsolatedAsyncioTestCase):
         calls = {x.name: json.loads(x.arguments) for x in response.output if x.type == 'function_call'}
         self.assertEqual(calls, {'first': {'x': 1}, 'second': {'y': 2}})
 
+    async def test_tool_continuation_preserves_reasoning_presence_on_wire(self):
+        cases = [
+            ({'reasoning_content': ''}, '', None),
+            ({'reasoning': ''}, '', None),
+            ({'reasoning_content': 'think'}, 'think', None),
+            ({'reasoning': 'think'}, 'think', None),
+            ({'reasoning_content': '', 'reasoning': 'alias'}, 'alias', None),
+            ({'reasoning_content': 'canonical', 'reasoning': 'alias'}, 'canonical', None),
+            ({'reasoning_content': None}, None, None),
+            ({}, None, None),
+            ({'reasoning_content': ''}, '', 'lookup now'),
+            ({'reasoning_content': 'think'}, 'think', 'lookup now'),
+        ]
+        for reasoning_delta, expected, content in cases:
+            with self.subTest(delta=reasoning_delta, content=content):
+                deltas = [reasoning_delta]
+                if content is not None:
+                    deltas.append({'content': content})
+                deltas.append({'tool_calls': [{
+                    'index': 0, 'id': 'call-one', 'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{"x":1}'},
+                }]})
+                response = await self.collect(deltas, finish='tool_calls')
+                history = [_dump_model(x) for x in response.output] + [{
+                    'type': 'function_call_output', 'call_id': 'call-one', 'output': 'found',
+                }]
+                requests = []
+
+                async def handle(request):
+                    requests.append(json.loads(request.content))
+                    return httpx.Response(200, json={
+                        'id': 'next', 'object': 'chat.completion', 'created': 1, 'model': 'test',
+                        'choices': [{'index': 0, 'finish_reason': 'stop',
+                                     'message': {'role': 'assistant', 'content': 'done'}}],
+                    })
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+                    model = OpenAIChatCompletionsModelWithRetry(
+                        'test', AsyncOpenAI(api_key='test', base_url='https://mock.invalid/v1', http_client=http),
+                        debug=False, short_model_name='test',
+                    )
+                    await model._fetch_response(None, history, ModelSettings(), [], None, [], None,
+                                                SimpleNamespace(include_data=lambda: False), stream=False)
+                messages = requests[0]['messages']
+                self.assertEqual([m['role'] for m in messages], ['assistant', 'tool'])
+                assistant = messages[0]
+                self.assertEqual('reasoning_content' in assistant, expected is not None)
+                if expected is not None:
+                    self.assertEqual(assistant['reasoning_content'], expected)
+                self.assertEqual(assistant.get('content'), content)
+                self.assertEqual(assistant['tool_calls'][0]['function'],
+                                 {'name': 'lookup', 'arguments': '{"x":1}'})
+                self.assertEqual(messages[1]['tool_call_id'], 'call-one')
+
     async def test_reasoning_only_output_is_preserved(self):
         response = await self.collect([{'reasoning': 'still thinking'}])
         self.assertEqual(response.output[0].content[-1].pure_thinking_str, 'still thinking')

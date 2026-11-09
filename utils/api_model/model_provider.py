@@ -503,7 +503,7 @@ class ConverterWithExplicitReasoningContent(Converter):
         return result
 
 
-def _extract_chunk_reasoning(delta: Any) -> str:
+def _extract_chunk_reasoning(delta: Any) -> str | None:
     """Pull the reasoning text out of a streaming delta.
 
     Providers disagree on the field name: the pangu endpoint used here emits the
@@ -511,8 +511,10 @@ def _extract_chunk_reasoning(delta: Any) -> str:
     non-streaming payload only carries `reasoning_content`. Prefer
     `reasoning_content` so both paths normalize to the same field. The order
     matches `_extract_message_reasoning` so streaming and non-streaming turns
-    round-trip under the same key.
+    round-trip under the same key. An empty string preserves field presence;
+    None means that the chunk carried no reasoning value.
     """
+    empty_value = None
     for field_name in _REASONING_FIELD_NAMES:
         value = getattr(delta, field_name, None)
         if value is None:
@@ -521,7 +523,9 @@ def _extract_chunk_reasoning(delta: Any) -> str:
                 value = model_extra.get(field_name)
         if value:
             return value if isinstance(value, str) else str(value)
-    return ""
+        if isinstance(value, str):
+            empty_value = value
+    return empty_value
 
 
 _STREAM_DIAG_PREFIX = "[STREAM_DIAG]"
@@ -622,6 +626,7 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
         stream: AsyncStream[ChatCompletionChunk],
     ) -> AsyncIterator[TResponseStreamEvent]:
         reasoning_parts: list[str] = []
+        saw_reasoning_field = False
         content_parts: list[str] = []
         saw_terminal_finish_reason = False
         # Diagnostic counters (see `_stream_diag`).
@@ -640,7 +645,7 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
         # itself, so reasoning (and the finish reason) has to be harvested on the
         # way past.
         async def tee() -> AsyncIterator[ChatCompletionChunk]:
-            nonlocal saw_terminal_finish_reason, n_content_chunks, n_reasoning_chunks
+            nonlocal saw_terminal_finish_reason, n_content_chunks, n_reasoning_chunks, saw_reasoning_field
             nonlocal n_tool_call_chunks, content_chars, text_tail
             journal = StreamJournal()
             async def recorded_chunks():
@@ -668,6 +673,8 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                         delta = choices[0].delta
                         if delta:
                             reasoning = _extract_chunk_reasoning(delta)
+                            if reasoning is not None:
+                                saw_reasoning_field = True
                             if reasoning:
                                 reasoning_parts.append(reasoning)
                                 n_reasoning_chunks += 1
@@ -736,7 +743,9 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                         "stream ended before a finish_reason"
                     )
                 try:
-                    event = cls._attach_reasoning(event, "".join(reasoning_parts))
+                    event = cls._attach_reasoning(
+                        event, "".join(reasoning_parts) if saw_reasoning_field else None
+                    )
                 except Exception as e:
                     # Preserving reasoning must never cost us the turn itself: on
                     # any failure fall back to the plain completed event.
@@ -744,8 +753,8 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
             yield event
 
     @classmethod
-    def _attach_reasoning(cls, event: ResponseStreamEvent, reasoning_text: str) -> ResponseStreamEvent:
-        if not reasoning_text:
+    def _attach_reasoning(cls, event: ResponseStreamEvent, reasoning_text: str | None) -> ResponseStreamEvent:
+        if reasoning_text is None:
             return event
 
         final_response = event.response
@@ -758,8 +767,8 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
         )
 
         if message is None:
-            # Reasoning-only turn: the upstream handler emits no message item, so
-            # create one in the same shape the non-streaming path produces.
+            # Keep reasoning before tool calls so the converter attaches both
+            # to the same assistant message on the next request.
             message = ExtendedResponseOutputMessage(
                 id=FAKE_RESPONSES_ID,
                 content=[],
@@ -767,15 +776,13 @@ class ChatCmplStreamHandlerWithReasoning(ChatCmplStreamHandler):
                 type="message",
                 status="completed",
             )
-            outputs.append(message)
+            outputs.insert(0, message)
         elif not isinstance(message, ExtendedResponseOutputMessage):
             # The upstream handler builds a plain ResponseOutputMessage whenever the
             # turn carries text. Its `content` field is typed as the base union
             # (output_text | refusal), so appending a reasoning block to it makes
             # pydantic emit a serializer warning on every later dump. Promote it to
             # the extended class, whose content field accepts the reasoning block.
-            # This is the root cause of the warnings seen in run3 — suppressing
-            # them at the dump sites was treating the symptom.
             outputs[outputs.index(message)] = message = ExtendedResponseOutputMessage(
                 **message.model_dump()
             )
