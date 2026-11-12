@@ -383,8 +383,8 @@ START_CONTAINER_ARGS+=(
     "-w" "/workspace"
     # Set image
     "$IMAGE_NAME"
-    # Keep the container alive for later exec
-    "sleep" "36000"
+    # The runner owns the deadline; keep the container alive through grading.
+    "sleep" "infinity"
 )
 
 echo "Container start command: ${START_CONTAINER_ARGS[*]}"

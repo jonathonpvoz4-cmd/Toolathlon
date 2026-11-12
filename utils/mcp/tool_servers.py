@@ -98,9 +98,9 @@ class MCPServerManager:
             'cache_tools_list': config.get('cache_tools_list', True)
         }
         
-        if self.hub_settings:
-            # Hub admission/HTTP proxy waits occur inside the MCP tool call. The
-            # harness task deadline and cancellation own the end-to-end budget.
+        if self.hub_settings and server_name != 'playwright_with_chunk':
+            # Hub-backed network calls may wait for admission. Local browser
+            # execution has no Hub admission queue and keeps its configured limit.
             kwargs['client_session_timeout_seconds'] = None
         elif timeout := config.get('client_session_timeout_seconds'):
             kwargs['client_session_timeout_seconds'] = timeout

@@ -152,3 +152,42 @@ for line in sys.stdin:
         result = await server.call_tool('delayed', {})
     assert result.content[0].text == 'unchanged-result'
     assert result.isError is False
+
+
+@pytest.mark.asyncio
+async def test_local_browser_stdio_deadline_returns_through_hub_callback(monkeypatch):
+    """Exercise SDK timeout -> authenticated callback error -> caller, no live Hub."""
+    from agents.mcp import MCPServerStdio
+    from utils.mcp.hub_transport import HubSettings, TaskBridge
+    from test_local_browser_timeout import initialize_local_server
+    kwargs = initialize_local_server(True, 'playwright_with_chunk', timeout=.15)
+    code = '''import json,sys,time
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r:continue
+ if r['method']=='initialize':
+  result={'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
+ elif r['method']=='tools/list':
+  result={'tools':[{'name':'browser_evaluate','inputSchema':{'type':'object'}}]}
+ else:
+  time.sleep(.5)
+  result={'content':[{'type':'text','text':'late'}],'isError':False}
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+'''
+    kwargs['params'] = {'command':sys.executable, 'args':['-B','-c',code]}
+    monkeypatch.setenv('MCPHUB_CALLBACK_HOST','127.0.0.1')
+    bridge = TaskBridge(HubSettings('http://hub.test','key','toolathlon',frozenset(),'','_'))
+    async with MCPServerStdio(**kwargs) as backend:
+        binding, token, url = await bridge.bind('playwright_with_chunk',backend,await backend.list_tools())
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await asyncio.wait_for(client.post(url+'/call-tool',
+                    headers={'Authorization':'Bearer '+token},
+                    json={'tool_name':'playwright_with_chunk_browser_evaluate','tool_args':{}}),2)
+            assert response.status_code == 200
+            result = response.json()
+            assert result['isError'] is True
+            assert result['_meta']['mcphub/taskException']['kind'] == 'mcp'
+            assert 'timed out' in result['content'][0]['text'].lower()
+        finally:
+            await bridge.unbind(binding)

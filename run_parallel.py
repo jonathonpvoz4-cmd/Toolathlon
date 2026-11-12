@@ -502,6 +502,14 @@ class AsyncTaskScheduler:
             self.failed_tasks += 1
             elapsed = (datetime.now() - task_start).total_seconds()
 
+            from utils.status_manager import TaskStatusManager
+            status_manager = TaskStatusManager(os.path.join(dump_path, tasks_folder, task_name))
+            status = status_manager.get_status()
+            if status.get('running') == 'running':
+                status_manager.update_running('fail')
+            elif status.get('preprocess') == 'running':
+                status_manager.update_preprocess('fail')
+
             traceback.print_exc()
             print(f"\n❌ [{datetime.now().strftime('%H:%M:%S')}] FAILED: {task_dir_arg}")
             print(f"   💥 Error: {str(e)[:100]}...")
