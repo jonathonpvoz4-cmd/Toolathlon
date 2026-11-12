@@ -378,6 +378,8 @@ class TaskAgent:
     def _update_peak_llm_usage(self, usage: Usage) -> None:
         """Track per-request token peaks and cache totals."""
         self._ensure_peak_usage_stats()
+        measured = getattr(usage, "provider_usage", None)
+        self.stats.setdefault("model_usage", []).append({"usage": measured, "endpoint": getattr(usage, "provider_endpoint", None)} if isinstance(measured, dict) else None)
         input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
         output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
         sequence_tokens = input_tokens + output_tokens

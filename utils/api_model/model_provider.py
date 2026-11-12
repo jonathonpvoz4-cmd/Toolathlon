@@ -938,7 +938,7 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
                 output_tokens=response.usage.completion_tokens,
                 total_tokens=response.usage.total_tokens,
             )
-            return add_cached_token_details(usage, response.usage)
+            return add_cached_token_details(usage, response.usage, "/v1/chat/completions")
         return Usage()
 
     @staticmethod
@@ -950,7 +950,7 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
                 output_tokens=response.usage.output_tokens,
                 total_tokens=response.usage.total_tokens,
             )
-            return add_cached_token_details(usage, response.usage)
+            return add_cached_token_details(usage, response.usage, "/v1/responses")
         return Usage()
 
     async def _collect_streamed_response(
