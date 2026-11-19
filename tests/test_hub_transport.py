@@ -242,6 +242,8 @@ def test_manager_keeps_preparation_direct_and_shared_credentials_in_hub(settings
     assert direct.hub_settings is None
     assert isinstance(direct.servers['fetch'],module.MCPServerStdio)
     assert direct.servers['fetch'].client_session_timeout_seconds == 100
+    (tmp_path/'huggingface.yaml').write_text(
+        'name: huggingface\nparams:\n  command: npx\n  args: [mcp-remote, https://huggingface.co/mcp, --header, "Authorization: Bearer account-key"]\nclient_session_timeout_seconds: 120\n')
     (tmp_path/'shared.yaml').write_text('name: howtocook\nparams:\n  command: never-expand-shared\n')
     original_expand = module.MCPServerManager._process_config_params
     def task_only_expand(self, params):
@@ -255,6 +257,11 @@ def test_manager_keeps_preparation_direct_and_shared_credentials_in_hub(settings
     assert isinstance(routed.servers['fetch'],module.HubTaskServer)
     assert routed.servers['fetch'].backend.client_session_timeout_seconds is None
     assert isinstance(routed.servers['howtocook'],module.HubSharedServer)
+    assert isinstance(routed.servers['huggingface'],module.HubTaskServer)
+    hf = routed.servers['huggingface'].backend
+    assert hf.client_session_timeout_seconds == 120
+    assert hf.params['url'] == 'https://huggingface.co/mcp'
+    assert hf.params['headers']['Authorization'] == 'Bearer account-key'
     (tmp_path/'other.yaml').write_text('name: notion\nparams:\n  command: invalid\n')
     with pytest.raises(ValueError):
         module.MCPServerManager('/tmp/workspace',str(tmp_path),use_hub=True)

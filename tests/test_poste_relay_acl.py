@@ -61,3 +61,26 @@ def test_guard_configuration_failure_stops_before_clearing_bans(monkeypatch):
     with pytest.raises(module.subprocess.CalledProcessError):
         module.trust_gateways('docker', 'poste', {
             'NetworkSettings': {'Networks': {'bridge': {'Gateway': '172.17.0.1'}}}})
+
+
+def test_failure_diagnostics_keep_stage_and_stderr_without_command_or_secrets(monkeypatch, capsys):
+    monkeypatch.setenv('POSTE_PASSWORD', 'private-test-password')
+    error = module.subprocess.CalledProcessError(
+        1, ['docker', 'exec', 'sensitive-command'],
+        output='inspect environment must not be printed',
+        stderr='SQLSTATE: table guard missing; password=private-test-password; Authorization: Bearer unrelated-credential')
+    module.report_failure('write mail database gateway whitelist', error)
+    text = capsys.readouterr().err
+    assert 'stage=write mail database gateway whitelist' in text
+    assert 'exit_code=1' in text and 'table guard missing' in text
+    assert 'private-test-password' not in text
+    assert 'unrelated-credential' not in text
+    assert 'sensitive-command' not in text and 'inspect environment' not in text
+
+
+def test_timeout_diagnostics_preserve_stage_and_partial_stderr(capsys):
+    error = module.subprocess.TimeoutExpired(['docker', 'exec'], 15, stderr=b'Redis socket unavailable')
+    module.report_failure('clear gateway automatic bans in mail Redis', error)
+    text = capsys.readouterr().err
+    assert 'error=TimeoutExpired' in text and 'timeout_seconds=15' in text
+    assert 'Redis socket unavailable' in text

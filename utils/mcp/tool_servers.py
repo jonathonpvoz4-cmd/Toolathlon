@@ -105,7 +105,10 @@ class MCPServerManager:
         elif timeout := config.get('client_session_timeout_seconds'):
             kwargs['client_session_timeout_seconds'] = timeout
         
-        if server_type == 'stdio':
+        if server_name == 'huggingface':
+            from utils.mcp.huggingface_transport import HuggingFaceMCPServer
+            server = HuggingFaceMCPServer(params, config)
+        elif server_type == 'stdio':
             server = MCPServerStdio(**kwargs)
         elif server_type == 'sse':
             server = MCPServerSse(**kwargs)

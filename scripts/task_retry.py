@@ -81,6 +81,8 @@ def has_terminal_result(directory, *, retry_exhausted=False):
         if state in ('timeout', 'max_turn_exceeded'):
             return score['pass'] is None or isinstance(score['pass'], bool)
         if state == 'fail' and score['pass'] is None:
+            if huggingface_transport_failure(directory):
+                return False
             if _api_failure(directory):
                 return retry_exhausted or retry_marker(directory).exists()
             trajectory = json.loads((directory / 'traj_log.json').read_text())
@@ -90,6 +92,20 @@ def has_terminal_result(directory, *, retry_exhausted=False):
     except (OSError, ValueError, AttributeError):
         pass
     return False
+
+
+def huggingface_transport_failure(directory):
+    """A lost tool session is not a completed model answer, even with a partial trace."""
+    directory = Path(directory)
+    try:
+        status = json.loads((directory / 'status.json').read_text())
+        score = json.loads((directory / 'eval_res.json').read_text())
+        return (status.get('preprocess') == 'done' and status.get('running') == 'fail'
+                and score.get('pass', False) is None
+                and re.search(r'^HUGGINGFACE_MCP_TRANSPORT_FAILURE\s*$',
+                              (directory / 'run.log').read_text(errors='replace'), re.M) is not None)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def deferred_retry_reason(directory):

@@ -5,10 +5,43 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 
 # Preserve the benchmark's existing private-network policy.
 DEFAULT_SOURCES = ('127.0.0.0/8', '192.168.0.0/16', '172.16.0.0/12', '10.0.0.0/8')
+
+
+def report_failure(stage, error):
+    # Never print argv or stdout: inspect output contains the container env.
+    detail = error.stderr if isinstance(error, subprocess.SubprocessError) else str(error)
+    if isinstance(detail, bytes):
+        detail = detail.decode(errors='replace')
+    detail = detail or ''
+    for name, value in os.environ.items():
+        if len(value) >= 4 and re.search(r'(?i)password|secret|token|key', name):
+            detail = detail.replace(value, '[REDACTED]')
+    detail = re.sub(r'(?i)(https?://)[^\s/@]+:[^\s/@]+@', r'\1[REDACTED]@', detail)
+    detail = re.sub(
+        r'(?i)(authorization\s*[:=]\s*(?:bearer\s+)?|bearer\s+|(?:password|api[_-]?key|token|secret)\s*[:=]\s*)[^\s,;]+',
+        r'\1[REDACTED]', detail)
+    detail = ' '.join(detail.split())[-1600:]
+    fields = f'SMTP relay ACL failed: stage={stage}; error={type(error).__name__}'
+    if isinstance(error, subprocess.CalledProcessError):
+        fields += f'; exit_code={error.returncode}'
+    if isinstance(error, subprocess.TimeoutExpired):
+        fields += f'; timeout_seconds={error.timeout}'
+    if detail:
+        fields += f'; detail={detail}'
+    print(fields, file=sys.stderr, flush=True)
+
+
+def run_step(stage, args, timeout):
+    try:
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        report_failure(stage, error)
+        raise
 
 
 def gateway_sources(inspected):
@@ -72,8 +105,8 @@ def trust_gateways(runtime, container, inspected):
     sources = gateway_sources(inspected)
     if not sources:
         return
-    subprocess.run([runtime, 'exec', container, 'php', '-r', TRUST_GATEWAY_PHP,
-                    json.dumps(sources)], check=True, capture_output=True, text=True, timeout=30)
+    run_step('write mail database gateway whitelist',
+             [runtime, 'exec', container, 'php', '-r', TRUST_GATEWAY_PHP, json.dumps(sources)], 30)
     # The native whitelist takes precedence over automatic bans. Remove only
     # this gateway's previous automatic ban/counter; leave other clients alone.
     keys = []
@@ -82,8 +115,8 @@ def trust_gateways(runtime, container, inspected):
         subnet = (str(ipaddress.ip_network(f'{address}/56', strict=False))
                   if address.version == 6 else source)
         keys.extend((f'guard|{subnet}', f'bbc|{subnet}'))
-    subprocess.run([runtime, 'exec', container, 'redis-cli', '-s', '/var/run/redis/redis.sock',
-                    'DEL', *keys], check=True, capture_output=True, text=True, timeout=15)
+    run_step('clear gateway automatic bans in mail Redis',
+             [runtime, 'exec', container, 'redis-cli', '-s', '/var/run/redis/redis.sock', 'DEL', *keys], 15)
 
 
 def main():
@@ -92,16 +125,22 @@ def main():
     parser.add_argument('--container', required=True)
     parser.add_argument('--trust-gateways', action='store_true')
     args = parser.parse_args()
+    stage = 'parse mail container network'
     try:
-        result = subprocess.run([args.runtime, 'inspect', '--', args.container],
-                                check=True, capture_output=True, text=True, timeout=15)
+        result = run_step('inspect mail container',
+                          [args.runtime, 'inspect', '--', args.container], 15)
         inspected = json.loads(result.stdout)
         if not isinstance(inspected, list) or len(inspected) != 1:
             raise ValueError('Expected one mail container')
+        stage = 'validate SMTP trusted sources'
         sources = relay_sources(inspected[0], os.getenv('POSTE_SMTP_TRUSTED_SOURCES', ''))
         if args.trust_gateways:
+            stage = 'parse gateway whitelist'
             trust_gateways(args.runtime, args.container, inspected[0])
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError) as error:
+        report_failure(stage, error)
+        parser.exit(1, 'Cannot build SMTP relay ACL; check the container network and POSTE_SMTP_TRUSTED_SOURCES.\n')
+    except (OSError, subprocess.SubprocessError):
         parser.exit(1, 'Cannot build SMTP relay ACL; check the container network and POSTE_SMTP_TRUSTED_SOURCES.\n')
     print('\n'.join(sources))
 

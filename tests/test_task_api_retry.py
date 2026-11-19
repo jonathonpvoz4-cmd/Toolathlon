@@ -10,6 +10,43 @@ from scripts.task_retry import can_retry_api_failure, retry_marker
 from scripts.n_run import execute_repetitions
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('succeeds', [True, False])
+async def test_lost_tool_sessions_use_one_deferred_environment_retry(tmp_path, monkeypatch, succeeds):
+    from scripts.task_retry import deferred_retry_reason, selected_result
+    scheduler = scheduler_class()(None, 2)
+    calls = []
+
+    async def execute(task, tag, model, provider, maxstep, *args, **kwargs):
+        directory = Path(kwargs['dump_path']) / task
+        calls.append(directory)
+        if '_retry' in str(directory) and succeeds:
+            result(directory)
+        else:
+            result(directory, None, 'fail', [{'role': 'user', 'content': 'task'}])
+            (directory/'run.log').write_text('HUGGINGFACE_MCP_TRANSPORT_FAILURE\n')
+
+    monkeypatch.setattr(scheduler, '_execute_task', execute)
+    await execute_repetitions(['task'], 3, 'model', tmp_path, Path('config.json'), scheduler)
+    assert len(calls) == 6
+    assert [p.parent.parent.name for p in calls[:3]] == ['run1', 'run2', 'run3']
+    for index in range(1, 4):
+        original = tmp_path/f'run{index}/finalpool/task'
+        retry = selected_result(original)
+        assert retry == tmp_path/f'run{index}_retry/finalpool/task'
+        assert deferred_retry_reason(original) is None
+        assert has_terminal_result(retry, retry_exhausted=True) is succeeds
+        assert not has_terminal_result(original)
+
+
+@pytest.mark.parametrize('state,passed', [('done', False), ('done', True), ('max_turn_exceeded', None)])
+def test_tool_transport_warning_does_not_replace_a_terminal_model_result(tmp_path, state, passed):
+    from scripts.task_retry import deferred_retry_reason
+    result(tmp_path, passed, state)
+    (tmp_path/'run.log').write_text('HUGGINGFACE_MCP_TRANSPORT_FAILURE\n')
+    assert deferred_retry_reason(tmp_path) is None
+
+
 def api_failure(directory, error=504):
     result(directory, None, 'fail', [{'role': 'user', 'content': 'task'}])
     (directory/'run.log').write_text(
