@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 
 # Preserve the benchmark's existing private-network policy.
@@ -70,6 +71,71 @@ def relay_sources(inspected, extra=''):
 
 # Poste's relay ACL does not exempt clients from block_bad_connections.
 # Use its native guard whitelist for the precise local bridge gateways only.
+MAIL_READY_PHP = r'''
+if (!is_file('/data/users.db')) {
+    fwrite(STDERR, "Mail database has not been created\n");
+    exit(75);
+}
+try {
+    $db = new PDO('sqlite:/data/users.db', null, null, [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY,
+    ]);
+    $db->query('SELECT identifier, block, priority, start, "end", comment FROM guard LIMIT 0');
+} catch (PDOException $error) {
+    if (strpos($error->getMessage(), 'no such table: guard') !== false ||
+        strpos($error->getMessage(), 'database is locked') !== false) {
+        fwrite(STDERR, "Mail guard table is not ready: ".$error->getMessage()."\n");
+        exit(75);
+    }
+    throw $error;
+}
+$redis = @stream_socket_client('unix:///var/run/redis/redis.sock', $errno, $errstr, 1);
+if (!$redis) {
+    fwrite(STDERR, "Mail Redis socket is not ready\n");
+    exit(75);
+}
+stream_set_timeout($redis, 1);
+fwrite($redis, "*1\r\n$4\r\nPING\r\n");
+$pong = fgets($redis);
+fclose($redis);
+if ($pong !== "+PONG\r\n") {
+    fwrite(STDERR, "Mail Redis did not return PONG\n");
+    exit(75);
+}
+'''
+
+
+def wait_for_mail_ready(runtime, container):
+    stage = 'wait for mail guard table and Redis'
+    args = [runtime, 'exec', container, 'php', '-r', MAIL_READY_PHP]
+    deadline = time.monotonic() + 120
+    last_error = subprocess.TimeoutExpired(args, 120)
+    print('Waiting for mail guard table and Redis readiness (up to 120s)', file=sys.stderr, flush=True)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = subprocess.run(args, capture_output=True, text=True,
+                                    timeout=min(10, remaining))
+            if result.returncode == 0:
+                return
+            last_error = subprocess.CalledProcessError(result.returncode, args, stderr=result.stderr)
+            if result.returncode != 75:
+                report_failure(stage, last_error)
+                raise last_error
+        except subprocess.TimeoutExpired as error:
+            last_error = error
+        except OSError as error:
+            report_failure(stage, error)
+            raise
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    error = subprocess.TimeoutExpired(args, 120, stderr=last_error.stderr)
+    report_failure(stage, error)
+    raise error
+
+
 TRUST_GATEWAY_PHP = r'''
 $db = new PDO('sqlite:/data/users.db');
 $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
@@ -105,6 +171,7 @@ def trust_gateways(runtime, container, inspected):
     sources = gateway_sources(inspected)
     if not sources:
         return
+    wait_for_mail_ready(runtime, container)
     run_step('write mail database gateway whitelist',
              [runtime, 'exec', container, 'php', '-r', TRUST_GATEWAY_PHP, json.dumps(sources)], 30)
     # The native whitelist takes precedence over automatic bans. Remove only
