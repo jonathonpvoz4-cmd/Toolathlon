@@ -106,7 +106,8 @@ async def main():
     daemon = subprocess.Popen(['dind', 'dockerd', '--host=unix:///var/run/docker.sock',
                                '--data-root=/var/lib/docker', '--storage-driver=fuse-overlayfs',
                                '--iptables=true'],
-                              stdout=open('/tmp/dockerd.log', 'a'), stderr=subprocess.STDOUT)
+                              stdout=open(os.environ.get('TOOLATHLON_DOCKERD_LOG_PATH', '/tmp/dockerd.log'), 'a'),
+                              stderr=subprocess.STDOUT)
     app = web.Application(client_max_size=0)
     app['client'] = ClientSession(timeout=ClientTimeout(total=None))
     app.router.add_post('/callbacks/{container}/{port}/{path:.*}', callback)
