@@ -21,10 +21,25 @@ def download_timeout(timeout):
     return (connect or 15, max(read or DOWNLOAD_READ_SECONDS, DOWNLOAD_READ_SECONDS))
 
 
+def recover_incomplete_stream(response):
+    """Classify a truncated Hub stream so the pinned SDK resumes with Range.
+
+    No bytes are replayed here. The SDK owns the file offset and response retry.
+    """
+    original = response.iter_content
+    def iter_content(*args, **kwargs):
+        try:
+            yield from original(*args, **kwargs)
+        except requests.exceptions.ChunkedEncodingError:
+            response.close()
+            raise requests.ConnectionError('Hugging Face download stream interrupted') from None
+    response.iter_content = iter_content
+
+
 class DownloadRecovery:
     """Retry before response delivery only; the SDK still owns body resume/ranges."""
     def send(self, request, **kwargs):
-        if not hub_enabled() or request.method != 'GET' or not kwargs.get('stream'):
+        if not hub_enabled() or request.method not in {'GET', 'HEAD'}:
             return super().send(request, **kwargs)
         kwargs['timeout'] = download_timeout(kwargs.get('timeout'))
         for attempt in range(DOWNLOAD_ATTEMPTS):
@@ -36,6 +51,8 @@ class DownloadRecovery:
                 reason = type(error).__name__
             else:
                 if response.status_code not in {502, 503, 504} or attempt == DOWNLOAD_ATTEMPTS - 1:
+                    if request.method == 'GET' and kwargs.get('stream'):
+                        recover_incomplete_stream(response)
                     return response
                 reason = f'HTTP {response.status_code}'
                 response.close()
