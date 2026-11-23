@@ -10,7 +10,7 @@ import copy
 from urllib.parse import urlsplit, parse_qs
 from fnmatch import fnmatchcase
 
-from utils.mcp.hub_timeouts import hub_requests_timeout
+from utils.mcp.hub_timeouts import hub_requests_timeout, upstream_timeout_headers, transport_wait_seconds
 from utils.mcp.workspace_http import hub_enabled, endpoint
 from utils.mcp.workspace_credentials import CredentialError
 from utils.mcp.run_config import run_config_file
@@ -91,8 +91,9 @@ def _send_adapter(original_send):
         url, headers = selected
         mapped = request.copy()
         mapped.url, mapped.headers = url, headers
+        mapped.headers.update(upstream_timeout_headers(kwargs.get('timeout')))
         follow = kwargs.pop('allow_redirects', True)
-        response = original_send(self, mapped, allow_redirects=False, **{**kwargs, 'proxies': {}, 'timeout': hub_requests_timeout()})
+        response = original_send(self, mapped, allow_redirects=False, **{**kwargs, 'proxies': {}, 'timeout': hub_requests_timeout(kwargs.get('timeout'))})
         response.request, response.url = request, request.url
         response._next = None
         if follow:
@@ -114,7 +115,8 @@ def http_request(method, url, **kwargs):
     selected = mapping(url, headers, kwargs.get('data'))
     if selected:
         url, headers = selected
-        kwargs['timeout'] = hub_requests_timeout()
+        headers.update(upstream_timeout_headers(kwargs.get('timeout')))
+        kwargs['timeout'] = hub_requests_timeout(kwargs.get('timeout'))
     kwargs['allow_redirects'] = False
     return requests.request(method, url, headers=headers, **kwargs)
 
@@ -132,7 +134,8 @@ def install_google_http():
         selected = mapping(url, headers or {}, body)
         if selected:
             target, mapped = selected
-            response = self.session.request(method, target, data=body, headers=mapped, timeout=hub_requests_timeout(), allow_redirects=False, **kwargs)
+            mapped.update(upstream_timeout_headers(timeout))
+            response = self.session.request(method, target, data=body, headers=mapped, timeout=hub_requests_timeout(timeout), allow_redirects=False, **kwargs)
             return transport._Response(response)
         return original_request(self, url, method=method, body=body, headers=headers, timeout=timeout, **kwargs)
     transport.Request.__call__ = request
@@ -145,9 +148,9 @@ def install_google_http():
             target, forwarded = selected
             proxy = copy.copy(self)
             proxy.follow_redirects = False
-            # httplib2 has one socket timeout for connect/read. Do not reuse a
-            # direct read deadline (or an already-open socket with that deadline).
-            proxy.timeout = None
+            # A copied connection must not retain the direct socket's deadline.
+            forwarded.update(upstream_timeout_headers(self.timeout))
+            proxy.timeout = transport_wait_seconds(self.timeout)
             proxy.connections = {}
             try:
                 response, content = original_http(proxy, target, method=method, body=body, headers=forwarded, **kwargs)

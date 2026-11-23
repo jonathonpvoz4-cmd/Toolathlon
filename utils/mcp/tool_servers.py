@@ -98,11 +98,10 @@ class MCPServerManager:
             'cache_tools_list': config.get('cache_tools_list', True)
         }
         
-        if self.hub_settings and server_name != 'playwright_with_chunk':
-            # Hub-backed network calls may wait for admission. Local browser
-            # execution has no Hub admission queue and keeps its configured limit.
-            kwargs['client_session_timeout_seconds'] = None
-        elif timeout := config.get('client_session_timeout_seconds'):
+        # Hub admission finishes before TaskBridge calls this local backend.
+        # Keep the native execution deadline; only the outer Hub transport waits
+        # for admission without consuming this MCP session's execution budget.
+        if timeout := config.get('client_session_timeout_seconds'):
             kwargs['client_session_timeout_seconds'] = timeout
         
         if server_name == 'huggingface':

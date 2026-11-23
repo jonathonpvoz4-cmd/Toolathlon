@@ -34,11 +34,13 @@ def initialize_local_server(hub, name, timeout=120):
     return captured
 
 
-def test_browser_preserves_native_deadline_but_other_hub_tools_keep_queue_waits():
-    assert initialize_local_server(True,'playwright_with_chunk')['client_session_timeout_seconds']==120
-    assert initialize_local_server(False,'playwright_with_chunk')['client_session_timeout_seconds']==120
-    assert initialize_local_server(True,'github')['client_session_timeout_seconds'] is None
-    assert initialize_local_server(False,'github')['client_session_timeout_seconds']==120
+@pytest.mark.parametrize('name,timeout', [
+    ('playwright_with_chunk', 120), ('k8s', 600), ('github', 100),
+    ('fetch', 100), ('notion', 120),
+])
+def test_task_backends_preserve_native_execution_deadlines_in_both_modes(name, timeout):
+    assert initialize_local_server(True, name, timeout)['client_session_timeout_seconds'] == timeout
+    assert initialize_local_server(False, name, timeout)['client_session_timeout_seconds'] == timeout
 
 
 def test_container_keepalive_has_no_fixed_task_budget_and_can_be_stopped():

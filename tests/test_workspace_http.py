@@ -44,7 +44,8 @@ def test_github_rewrites_requests_without_sending_upstream_key(hub, monkeypatch)
     assert 'upstream-secret' not in repr(calls)
     assert calls[0][2]['headers']['Authorization'] == 'Bearer hub-group-key'
     assert calls[0][2]['headers']['X-MCPHub-Run-Token'] == 'run-capability-a'
-    assert calls[0][2]['timeout'] == (15, None)
+    assert calls[0][2]['timeout'] == (15, 1115)
+    assert calls[0][2]['headers']['X-MCPHub-Upstream-Timeout-Ms'] == '500000'
     assert calls[0][2]['allow_redirects'] is False
 
 

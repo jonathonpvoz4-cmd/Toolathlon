@@ -16,9 +16,9 @@ from utils.mcp.hub_notion import NotionTransport
 
 def test_hub_transport_waits_keep_finite_connection_limits():
     timeout = hub_http_timeout()
-    assert timeout.read is None and timeout.write is None
+    assert timeout.read == timeout.write == 915
     assert timeout.connect == timeout.pool == 15
-    assert hub_requests_timeout() == (15, None)
+    assert hub_requests_timeout() == (15, 915)
 
 
 @pytest.mark.asyncio
@@ -68,7 +68,9 @@ def test_mapped_sdk_http_waits_change_only_the_hub_route(monkeypatch):
     monkeypatch.setattr(sdk, 'mapping', lambda *args: ('http://hub.test/route', {}))
     wrapped(session, req, timeout=10, allow_redirects=False)
     assert calls[-1][0] == 'http://hub.test/route'
-    assert calls[-1][1]['timeout'] == (15, None)
+    assert calls[-1][1]['timeout'] == (15, 625)
+    assert calls[-1][0] == 'http://hub.test/route'
+    assert calls[-1][1]['allow_redirects'] is False
     assert len(calls) == 2
 
 
@@ -85,7 +87,8 @@ def test_notion_hub_transport_does_not_keep_sdk_direct_timeout(monkeypatch):
                              extensions={'timeout': {'connect': 5, 'read': 10, 'write': 10, 'pool': 5}})
     try:
         assert transport.handle_request(original).status_code == 200
-        assert seen[0].extensions['timeout']['read'] is None
+        assert seen[0].extensions['timeout']['read'] == 625
+        assert seen[0].headers['X-MCPHub-Upstream-Timeout-Ms'] == '10000'
         assert seen[0].extensions['timeout']['connect'] == 15
         assert original.extensions['timeout']['read'] == 10
         assert len(seen) == 1
@@ -128,30 +131,6 @@ async def test_disconnect_cancels_waiting_task_backend_without_replaying(monkeyp
         assert calls == ['write_file']
     finally:
         await bridge.unbind(binding)
-
-
-@pytest.mark.asyncio
-async def test_real_stdio_tool_can_finish_after_old_read_deadline():
-    from agents.mcp import MCPServerStdio
-    code = '''import json,sys,time
-for line in sys.stdin:
- r=json.loads(line)
- if 'id' not in r:continue
- if r['method']=='initialize':
-  result={'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
- elif r['method']=='tools/list':
-  result={'tools':[{'name':'delayed','inputSchema':{'type':'object'}}]}
- else:
-  time.sleep(.08)
-  result={'content':[{'type':'text','text':'unchanged-result'}],'isError':False}
- print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
-'''
-    server = MCPServerStdio(params={'command':sys.executable, 'args':['-B','-c',code]},
-                             client_session_timeout_seconds=None)
-    async with server:
-        result = await server.call_tool('delayed', {})
-    assert result.content[0].text == 'unchanged-result'
-    assert result.isError is False
 
 
 @pytest.mark.asyncio

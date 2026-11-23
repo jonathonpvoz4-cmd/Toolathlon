@@ -181,7 +181,7 @@ async def test_task_http_timeout_is_explicit_private_and_not_retried(settings, t
     message = str(raised.value)
     assert 'google_sheet' in message and 'call-tool' in message
     assert timeout_type.__name__ in message and '15s' in message
-    assert 'task cancellation' in message
+    assert 'configured local MCP deadline' in message
     assert len(calls) == 1
     for secret in ['private-lease', 'private-capability', 'private-argument',
                    'sensitive-upstream-value', settings.token, settings.root]:
@@ -255,7 +255,7 @@ def test_manager_keeps_preparation_direct_and_shared_credentials_in_hub(settings
     monkeypatch.setattr(module.MCPServerManager,'_process_config_params',task_only_expand)
     routed = module.MCPServerManager('/tmp/workspace',str(tmp_path),use_hub=True)
     assert isinstance(routed.servers['fetch'],module.HubTaskServer)
-    assert routed.servers['fetch'].backend.client_session_timeout_seconds is None
+    assert routed.servers['fetch'].backend.client_session_timeout_seconds == 100
     assert isinstance(routed.servers['howtocook'],module.HubSharedServer)
     assert isinstance(routed.servers['huggingface'],module.HubTaskServer)
     hf = routed.servers['huggingface'].backend
@@ -373,7 +373,7 @@ async def test_hub_task_wait_does_not_reuse_native_read_timeout_and_still_cancel
     calls = []
     async def handle(request):
         calls.append(request)
-        assert request.extensions['timeout']['read'] is None
+        assert request.extensions['timeout']['read'] == pytest.approx(615.01)
         assert request.extensions['timeout']['connect'] == 15
         started.set()
         await release.wait()
@@ -400,8 +400,8 @@ async def test_hub_task_wait_does_not_reuse_native_read_timeout_and_still_cancel
     assert len(calls) == 2, 'neither success nor cancellation replays a tool request'
 
 
-def test_shared_hub_mcp_has_no_native_session_deadline(settings):
+def test_shared_hub_mcp_has_finite_queue_aware_session_deadline(settings):
     from utils.mcp.hub_transport import HubSharedServer
     server = HubSharedServer('howtocook', settings, {'client_session_timeout_seconds': 10})
-    assert server.client_session_timeout_seconds is None
-    assert server.params['sse_read_timeout'].total_seconds() == 36000
+    assert server.client_session_timeout_seconds == 625
+    assert server.params['sse_read_timeout'].total_seconds() == 625
