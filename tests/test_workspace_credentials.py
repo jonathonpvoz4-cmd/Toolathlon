@@ -284,6 +284,8 @@ def test_all_account_declarations_are_credential_free_and_exported():
     assert sum(bool(s.get('values') or s.get('files')) for s in module.SCHEMAS.values()) == 10
     assert module.SCHEMAS['woocommerce'].keys() == {'managed'}
     assert module.SCHEMAS['huggingface']['values'][0]['name'] == 'huggingface_token'
+    assert all(b['egress'] == 'ip-pool' for b in module.SCHEMAS['huggingface']['http'])
+    assert module.SCHEMAS['huggingface']['http'][0]['streaming'] is True
     google = module.SCHEMAS['google_calendar']['files'][0]
     assert google == module.SCHEMAS['google_forms']['files'][0] == module.SCHEMAS['google_sheet']['files'][0]
     assert json.loads(google['template'])['refresh_token'] == ''

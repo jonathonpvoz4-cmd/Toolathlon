@@ -92,6 +92,22 @@ def native_timeout(config: dict[str, Any]) -> float:
     return timeout
 
 
+def huggingface_hub_params(params: dict[str, Any], settings: HubSettings) -> dict[str, Any]:
+    """Use Hub account authorization while retaining the native HF session transport."""
+    run = os.getenv('MCPHUB_RUN_ID', '')
+    if not run or not os.getenv('MCPHUB_RUN_TOKEN'):
+        raise RuntimeError('Hugging Face MCP requires a live Hub workspace run')
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', run):
+        raise RuntimeError('Invalid Hub workspace run ID')
+    endpoint = f'{settings.root}/api/workspace-runs/{run}/http/huggingface/api/mcp'
+    if str(params.get('url', '')).rstrip('/') not in {'https://huggingface.co/mcp', endpoint}:
+        raise RuntimeError('Unsupported Hugging Face MCP endpoint configuration')
+    headers = {**settings.headers, 'X-MCPHub-Stage': 'tool'}
+    if os.getenv('MCPHUB_TASK_ID'):
+        headers['X-MCPHub-Task-Id'] = os.environ['MCPHUB_TASK_ID']
+    return {**params, 'url': endpoint, 'headers': headers}
+
+
 class HubSharedServer(MCPServerStreamableHttp):
     def __init__(self, name: str, settings: HubSettings, config: dict[str, Any]):
         headers = settings.headers
@@ -267,6 +283,8 @@ class HubTaskServer(MCPServer):
         self.tools = None
         self.http = httpx.AsyncClient(timeout=hub_http_timeout(self.timeout), follow_redirects=False)
         try:
+            if self.name == 'huggingface':
+                self.backend.params = huggingface_hub_params(self.backend.params, self.settings)
             if self.name == 'github':
                 from utils.mcp.hub_github import GithubAPIProxy
                 self.github_proxy = await GithubAPIProxy(self.settings, None).start()

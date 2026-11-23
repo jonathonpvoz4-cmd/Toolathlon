@@ -405,3 +405,48 @@ def test_shared_hub_mcp_has_finite_queue_aware_session_deadline(settings):
     server = HubSharedServer('howtocook', settings, {'client_session_timeout_seconds': 10})
     assert server.client_session_timeout_seconds == 625
     assert server.params['sse_read_timeout'].total_seconds() == 625
+
+
+def test_huggingface_mcp_uses_account_http_without_upstream_key(settings, monkeypatch):
+    from datetime import timedelta
+    from utils.mcp.huggingface_transport import HuggingFaceMCPServer
+    from utils.mcp.hub_transport import huggingface_hub_params
+    monkeypatch.setenv('MCPHUB_RUN_ID', 'run-123')
+    monkeypatch.setenv('MCPHUB_RUN_TOKEN', 'run-capability')
+    monkeypatch.setenv('MCPHUB_TASK_ID', 'task-one')
+    backend = HuggingFaceMCPServer({'args': ['mcp-remote', 'https://huggingface.co/mcp',
+        '--header', 'Authorization: Bearer hf_old']}, {'client_session_timeout_seconds': 120})
+    original = dict(backend.params)
+    result = huggingface_hub_params(original, settings)
+    assert result['url'] == 'http://192.168.0.22:3003/api/workspace-runs/run-123/http/huggingface/api/mcp'
+    assert 'hf_old' not in str(result)
+    assert result['headers']['Authorization'] == 'Bearer test-group-key'
+    assert result['headers']['X-MCPHub-Run-Token'] == 'run-capability'
+    assert result['headers']['X-MCPHub-Task-Id'] == 'task-one'
+    assert result['sse_read_timeout'] == result['timeout'] == timedelta(seconds=120)
+    assert huggingface_hub_params(result, settings) == result
+    assert original['url'] == 'https://huggingface.co/mcp'
+    monkeypatch.delenv('MCPHUB_RUN_TOKEN')
+    with pytest.raises(RuntimeError, match='live Hub workspace run'):
+        huggingface_hub_params(original, settings)
+
+
+@pytest.mark.asyncio
+async def test_huggingface_reconnect_keeps_native_transport(settings, monkeypatch):
+    from utils.mcp.huggingface_transport import HuggingFaceMCPServer
+    monkeypatch.setenv('MCPHUB_RUN_ID', 'run-123')
+    backend = HuggingFaceMCPServer({'args': []}, {})
+    observed = []
+
+    async def fail_start(self):
+        observed.append(dict(self.params))
+        raise RuntimeError('test startup failed')
+
+    monkeypatch.setattr(HuggingFaceMCPServer, '__aenter__', fail_start)
+    server = HubTaskServer('huggingface', backend, TaskBridge(settings), {})
+    for capability in ['first-capability', 'second-capability']:
+        monkeypatch.setenv('MCPHUB_RUN_TOKEN', capability)
+        with pytest.raises(RuntimeError, match='test startup failed'):
+            await server.connect()
+        assert observed[-1]['headers']['X-MCPHub-Run-Token'] == capability
+    assert len(observed) == 2

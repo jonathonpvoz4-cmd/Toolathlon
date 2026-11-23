@@ -115,6 +115,8 @@ Hugging Face、W&B、Google（Calendar/Forms/Sheets/Cloud）和 Snowflake 的预
 判分 SDK 网络请求也接入本轮 Hub HTTP 入口。保留原 SDK 的请求签名、OAuth 刷新、
 结果解析和重试；Cloud Logging 保留原生同步 unary gRPC，不替换成另一套 REST 工具。
 声明允许的 CDN/对象存储请求同样经过 Hub，不向存储域名注入账号 key。
+
+Hugging Face 的原生 MCP 会话也使用本轮账号的 Hub HTTP 入口，保留会话恢复和执行期限。其 API 与下载绑定使用 Hub 配置的 IP 池；API 绑定启用流式转发以保留 SSE 响应。Hub 需支持 `egress: ip-pool` 并配置可用代理，已有部署需更新 `workspaceSchema.http` 后重新进入工作区。
 未声明的认证服务地址会报错，不能悄悄退回直连；自定义服务地址需先扩展注册声明。
 
 此改动保留 7 个常驻 MCP 和原按任务 MCP 的架构，任务回调、原服务部署、重置和
