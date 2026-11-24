@@ -1112,6 +1112,14 @@ class TaskAgent:
             # Save final results to file
             await self.save_results()
             # Cleanup/close resources
+            from utils.general.agent_cleanup import cleanup_watchdog
+            watchdog = cleanup_watchdog.get()
+            if watchdog is not None:
+                watchdog.arm(0 if self.task_status == TaskStatus.SUCCESS else 1,
+                             self.mcp_manager)
+                print('[agent-cleanup] trajectory saved; disconnecting MCP servers', flush=True)
             await self.cleanup()
+            if watchdog is not None:
+                print('[agent-cleanup] MCP cleanup finished', flush=True)
             
         return self.task_status

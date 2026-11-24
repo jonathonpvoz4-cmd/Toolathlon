@@ -86,10 +86,12 @@ class HuggingFaceMCPServer(MCPServer):
     async def _close(self):
         if self.owner is not None:
             self.stop.set()
+            print('[huggingface] Closing MCP session', flush=True)
             try:
                 await self.owner
             finally:
                 self.owner = self.client = self.stop = None
+                print('[huggingface] MCP session owner exited', flush=True)
 
     async def _open(self):
         client = _Connection(

@@ -210,7 +210,7 @@ class MCPServerManager:
                     except asyncio.CancelledError:
                         # Normal cancellation, perform cleanup
                         if self.debug:
-                            print(f"  - Disconnecting server {name}")
+                            print(f"  - Disconnecting server {name}", flush=True)
                         raise  # Re-throw to trigger __aexit__
                     
                     # If connection successful, break retry loop

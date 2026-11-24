@@ -13,6 +13,7 @@ from utils.roles.task_agent import TaskStatus
 from utils.task_runner.runner import TaskRunner
 from utils.api_model.interrupted_stream import stream_output_dir
 from scripts.containerized.agent_budget import run_with_budget
+from utils.general.agent_cleanup import AgentCleanupWatchdog, cleanup_watchdog
 
 # Keep the one-shot main.py runtime patches active in the phased entry point.
 from utils.openai_agents_monkey_patch.custom_run_impl import *  # noqa: F401,F403,E402
@@ -104,15 +105,21 @@ def main() -> None:
     # consume_task_bundle unlinks the file before TaskRunner can initialize MCP
     # servers, local tools, or the model-backed agent.
     bundle = consume_task_bundle(args.bundle_file)
-    task_status = asyncio.run(
-        run_agent_phase(
-            bundle,
-            debug=args.debug,
-            allow_resume=args.allow_resume,
-            manual=args.manual,
-            timeout_seconds=args.timeout_seconds,
+    watchdog = AgentCleanupWatchdog()
+    token = cleanup_watchdog.set(watchdog)
+    try:
+        task_status = asyncio.run(
+            run_agent_phase(
+                bundle,
+                debug=args.debug,
+                allow_resume=args.allow_resume,
+                manual=args.manual,
+                timeout_seconds=args.timeout_seconds,
+            )
         )
-    )
+    finally:
+        watchdog.cancel()
+        cleanup_watchdog.reset(token)
 
     print(f"Agent phase finished with status: {task_status.value}")
     raise SystemExit(0 if task_status == TaskStatus.SUCCESS else 1)
