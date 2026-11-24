@@ -22,6 +22,17 @@ def response_timed_out(error):
             and error.error.message.startswith('Timed out while waiting for response to '))
 
 
+class _Connection(MCPServerStreamableHttp):
+    async def cleanup(self):
+        # Retain transport errors: the SDK otherwise logs and swallows the
+        # ExceptionGroup that explains an internally cancelled initialization.
+        async with self._cleanup_lock:
+            try:
+                await self.exit_stack.aclose()
+            finally:
+                self.session = None
+
+
 class HuggingFaceMCPServer(MCPServer):
     def __init__(self, params, config):
         args = params.get('args', [])
@@ -59,9 +70,14 @@ class HuggingFaceMCPServer(MCPServer):
     async def _own_connection(self, client, ready, stop):
         # The same task must enter/exit the SDK's AnyIO transport scopes.
         try:
-            async with client:
+            try:
+                await client.connect()
                 ready.set_result(client)
                 await stop.wait()
+            finally:
+                # SDK __aenter__ may be cancelled after opening transport scopes.
+                # __aexit__ is not called when __aenter__ fails.
+                await client.cleanup()
         except BaseException as error:
             if not ready.done():
                 ready.set_exception(error)
@@ -76,16 +92,21 @@ class HuggingFaceMCPServer(MCPServer):
                 self.owner = self.client = self.stop = None
 
     async def _open(self):
-        client = MCPServerStreamableHttp(
+        client = _Connection(
             name=self.name, params=self.params, cache_tools_list=self.cache_tools_list,
             client_session_timeout_seconds=self.client_session_timeout_seconds)
         ready = asyncio.get_running_loop().create_future()
         self.stop = asyncio.Event()
         self.owner = asyncio.create_task(self._own_connection(client, ready, self.stop))
         try:
-            self.client = await ready
+            self.client = await asyncio.shield(ready)
         except BaseException:
-            await self._close()
+            ready.cancel()
+            self.owner.cancel()
+            try:
+                await self._close()
+            except BaseException:
+                pass
             raise
 
     async def connect(self):

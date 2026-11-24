@@ -133,3 +133,62 @@ async def test_cancellation_is_not_retried_and_connection_is_closed(capsys):
         assert len(sessions) == len(calls) == 1
     assert server.owner is None
     assert FAILURE_MARKER not in capsys.readouterr().out
+
+
+async def _initialization_failure_probe(mode):
+    """Use a process boundary because leaked AnyIO scopes can spin the event loop."""
+    server = HuggingFaceMCPServer({'args': []}, {'client_session_timeout_seconds': .05})
+    server.params['timeout'] = server.params['sse_read_timeout'] = timedelta(seconds=2)
+    started = asyncio.Event()
+
+    async def handle(request):
+        started.set()
+        if mode == 'disconnect':
+            request.transport.close()
+        elif mode in {'timeout', 'cancel', 'outer_timeout'}:
+            await asyncio.sleep(.2)
+        return web.Response(status=503)
+
+    app = web.Application()
+    app.router.add_route('*', '/mcp', handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, '127.0.0.1', 0).start()
+    server.params['url'] = f'http://127.0.0.1:{runner.addresses[0][1]}/mcp'
+    try:
+        if mode == 'cancel':
+            task = asyncio.create_task(server.connect())
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif mode == 'outer_timeout':
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(.02):
+                    await server.connect()
+        else:
+            for _ in range(2):
+                with pytest.raises(Exception):
+                    await server.connect()
+        assert server.owner is None and server.client is None and server.stop is None
+        await server.cleanup()
+        # No transport owner or cancellation callback may survive a failed open.
+        await asyncio.sleep(.01)
+        assert not [t for t in asyncio.all_tasks()
+                    if '_own_connection' in t.get_coro().__qualname__]
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.parametrize('mode', ['error', 'disconnect', 'timeout', 'cancel', 'outer_timeout'])
+def test_initialization_failure_and_cancellation_release_transport_scopes(mode):
+    import subprocess
+
+    code = (f'import asyncio, runpy; scope = runpy.run_path({str(Path(__file__).resolve())!r}); '
+            f'asyncio.run(scope["_initialization_failure_probe"]({mode!r}))')
+    result = subprocess.run([sys.executable, '-P', '-c', code], capture_output=True,
+                            text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'closing of asynchronous generator' not in result.stderr
+    assert 'different task than it was entered' not in result.stderr
+    assert 'Task exception was never retrieved' not in result.stderr
