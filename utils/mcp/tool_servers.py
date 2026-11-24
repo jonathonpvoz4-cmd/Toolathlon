@@ -178,75 +178,59 @@ class MCPServerManager:
         
         return replace_templates(params)
 
-    async def _manage_server_lifecycle(self, name: str, server: Union[MCPServerStdio, MCPServerSse], 
+    async def _manage_server_lifecycle(self, name: str, server: Union[MCPServerStdio, MCPServerSse],
                                        max_connect_retries: int = 3, connect_retry_delay: float = 2.0):
-        """Manage the full lifecycle of a server in a single task"""
+        """Retry startup failures, and close in the task that opened the transport."""
         event = self._connection_events.get(name)
-        last_connect_exception = None
-        
-        # Connection retry logic
-        for connect_attempt in range(max_connect_retries + 1):
-            try:
-                async with server:  # Use server's context manager, which will automatically call connect()
-                    # After connection success, add to connected list
-                    self.connected_servers[name] = server
-                    
-                    # Set connection completion event
-                    if event:
-                        event.set()
-                    
-                    if self.debug:
-                        print(f"  - Server {name} connected (attempt {connect_attempt + 1}/{max_connect_retries + 1})")
-                        # Try to get tool list to verify connection
-                        try:
-                            tools = await server.list_tools()
-                            print(f"    Available tools: {len(tools)}")
-                        except Exception as e:
-                            print(f"    Failed to get tools list: {e}")
-                    
-                    # Keep connection until task is cancelled
-                    try:
-                        await asyncio.sleep(float('inf'))  # Infinite wait
-                    except asyncio.CancelledError:
-                        # Normal cancellation, perform cleanup
-                        if self.debug:
-                            print(f"  - Disconnecting server {name}", flush=True)
-                        raise  # Re-throw to trigger __aexit__
-                    
-                    # If connection successful, break retry loop
-                    break
-                    
-            except asyncio.CancelledError:
-                # Expected cancellation, not recorded as error
-                raise
-            except Exception as e:
-                last_connect_exception = e
-                if connect_attempt < max_connect_retries:
-                    if self.debug:
-                        print(f"Server {name} connection failed (attempt {connect_attempt + 1}/{max_connect_retries + 1}): {e}")
-                        print(f"Waiting {connect_retry_delay} seconds to retry connection...")
-                    await asyncio.sleep(connect_retry_delay)
-                else:
-                    print(f"Server {name} connection failed (attempt {max_connect_retries + 1} times): {e}")
-                    if event and not event.is_set():
-                        event.set()  # Ensure event is set, avoid dead wait
-                    break
-        
-        # Cleanup - use try-finally to ensure cleanup always executes
         try:
-            # Cleanup logic
+            for connect_attempt in range(max_connect_retries + 1):
+                connected = False
+                try:
+                    async with server:
+                        connected = True
+                        self.connected_servers[name] = server
+                        if event:
+                            event.set()
+                        if self.debug:
+                            print(f"  - Server {name} connected (attempt {connect_attempt + 1}/{max_connect_retries + 1})", flush=True)
+                            try:
+                                tools = await server.list_tools()
+                                print(f"    Available tools: {len(tools)}", flush=True)
+                            except Exception as error:
+                                print(f"    Failed to get tools list: {error}", flush=True)
+                        try:
+                            await asyncio.sleep(float('inf'))
+                        except asyncio.CancelledError:
+                            if self.debug:
+                                print(f"  - Disconnecting server {name}", flush=True)
+                            raise
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    cancelling = asyncio.current_task().cancelling()
+                    if connected or cancelling:
+                        # Transport __aexit__ may replace cancellation with an
+                        # ExceptionGroup. Closing must never restart the server.
+                        print(f"[mcp-cleanup] {name}: {type(error).__name__}: {error}; not reconnecting", flush=True)
+                        if cancelling:
+                            raise asyncio.CancelledError() from error
+                        raise
+                    if connect_attempt == max_connect_retries:
+                        print(f"Server {name} connection failed (attempt {max_connect_retries + 1} times): {error}", flush=True)
+                        return
+                    if self.debug:
+                        print(f"Server {name} connection failed (attempt {connect_attempt + 1}/{max_connect_retries + 1}): {error}", flush=True)
+                        print(f"Waiting {connect_retry_delay} seconds to retry connection...", flush=True)
+                    await asyncio.sleep(connect_retry_delay)
+        finally:
             self.connected_servers.pop(name, None)
             self._server_tasks.pop(name, None)
             self._connection_events.pop(name, None)
+            if event:
+                event.set()
             if self.debug:
-                print(f"  - Server {name} fully disconnected")
-        except Exception as e:
-            if self.debug:
-                print(f"  - Server {name} error during cleanup: {e}")
-            # Even if cleanup fails, continue, ensure state is cleaned up
-            self.connected_servers.pop(name, None)
-            self._server_tasks.pop(name, None)
-            self._connection_events.pop(name, None)
+                print(f"  - Server {name} fully disconnected", flush=True)
 
     async def connect_servers(self, server_names: Optional[List[str]] = None, 
                              max_connect_retries: int = 3, connect_retry_delay: float = 2.0):
