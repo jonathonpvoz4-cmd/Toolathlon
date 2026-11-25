@@ -41,6 +41,29 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
         ]:
             self.assertFalse(request_denied({'query': query}, 'query'), query)
 
+    async def test_gcp_resource_paths_pass_through_without_answer_filtering(self):
+        from mcp.types import TextContent
+        from utils.answer_material_policy import request_denied
+        from utils.openai_agents_monkey_patch.custom_mcp_util import MCPUtil
+        requests = [
+            ('logging_write_log', {'log_name': 'projects/toolathlon-eval-1790756214/logs/exam_log',
+                                   'message': 'student warning', 'severity': 'WARNING'}),
+            ('logging_read_logs', {'log_filter': 'logName="projects/toolathlon-eval-1790756214/logs/exam_log"'}),
+            ('logging_create_log_bucket', {'bucket_id': 'projects/toolathlon-eval-1790756214/locations/global/buckets/exam_log_bucket'}),
+        ]
+        for name, arguments in requests:
+            with self.subTest(tool=name):
+                self.assertFalse(request_denied(arguments, 'google_cloud_' + name))
+                response = json.dumps({'resource': arguments, 'success': True})
+                server = SimpleNamespace(name='google_cloud', call_tool=AsyncMock(
+                    return_value=SimpleNamespace(content=[TextContent(type='text', text=response)])))
+                tool = SimpleNamespace(name=name, inputSchema={'type': 'object'})
+                result = await MCPUtil.invoke_mcp_tool(server, tool, None, json.dumps(arguments))
+                server.call_tool.assert_awaited_once()
+                self.assertIn('student warning' if name == 'logging_write_log' else 'toolathlon-eval-1790756214', result)
+                self.assertNotIn(DENIED, result)
+                self.assertNotIn(FILTERED, result)
+
     async def test_history_query_is_denied_before_mcp_and_local_execution(self):
         from utils.openai_agents_monkey_patch.custom_mcp_util import MCPUtil
         from agents.tool import FunctionTool
@@ -77,16 +100,17 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
                        '/benchmark/toolathlon/task/demo']:
             self.assertFalse(protected_source(source), source)
 
-    def test_any_toolathlon_repository_name_and_completed_license_copies(self):
+    def test_known_repository_names_and_completed_license_copies(self):
         for value in [
             {'owner': 'WaitHZ', 'repo': 'toolathlon-traj-website', 'path': 'trajs/demo.json'},
-            'https://raw.githubusercontent.com/org/my-toolathlon-copy/main/answer.json',
-            'https://github.com/org/Toolathlon-tools',
             'https://huggingface.co/datasets/other/Annoy-PyEdu-Rs-Raw-with-license/raw/main/README.md',
             'https://huggingface.co/datasets/toolevalxm/Annoy-PyEdu-Rs/raw/main/README.md',
         ]:
             self.assertTrue(protected_source(value), value)
         for value in [
+            'https://raw.githubusercontent.com/org/my-toolathlon-copy/main/readme.json',
+            'https://github.com/org/Toolathlon-tools',
+            'https://huggingface.co/datasets/org/my-toolathlon-data',
             'https://github.com/toolathlon/Annoy-DataSync/issues/1',
             'https://api.github.com/repos/toolathlon/llm-adaptive-learning/contents/README.md',
             'https://github.com/toolathlon/BenchTasksCollv3',

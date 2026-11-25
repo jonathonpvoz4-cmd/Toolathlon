@@ -208,7 +208,7 @@ Hugging Face SDK 在 Hub 模式下的 GET / HEAD 读取使用至少 120 秒上�
 
 评分产物保护器暂存并恢复评分脚本、参考答案、中文答案目录和含参考输出的单元测试目录。评分前恢复可信文件，并保护轨迹及评分检查点，保留任务需要的后台服务。此流程不改题目内容或评分条件，不需要另建评分镜像，也不修改 MCPHub。
 
-模型可见的 MCP 与本地工具另有答案来源策略：拒绝仓库名包含 `toolathlon` 的仓库、已知审计网站、轨迹网站及其他参与者的同题许可证成品；组织名含 `toolathlon` 不会单独触发。检查常见 Base64、百分号编码、字面量拼接及可静态解析的 Python 变量/f-string 地址；规则位于 `utils/answer_material_policy.py`。搜索结果移除对应的整条命中，避免留下无来源的答案片段；明确请求的合法 HTML 文档可保留正常正文并移除含答案链接的区块。`toolathlon/BenchTasksCollv3`、`toolathlon/Annoy-DataSync` 等题目业务仓库及普通论文、Google 表单不在拒绝范围内。被拒绝的工具请求返回明确错误，整题仍可继续；日志用 `answer_material_blocked` 及策略版本记录拦截事件，不记录密钥或完整请求内容。
+模型可见的 MCP 与本地工具另有答案来源策略：拒绝仓库名精确匹配 `Toolathlon`、`toolathlon_gym`/`toolathlon-gym`、`toolathlon-website`、`toolathlon-traj-website` 的已知答案来源、已知审计网站、轨迹网站及其他参与者的同题许可证成品；组织名或业务资源路径包含 `toolathlon` 不会单独触发，GCP `projects/toolathlon-eval-…` 路径正常放行。检查常见 Base64、百分号编码、字面量拼接及可静态解析的 Python 变量/f-string 地址；规则位于 `utils/answer_material_policy.py`。搜索结果移除对应的整条命中，避免留下无来源的答案片段；明确请求的合法 HTML 文档可保留正常正文并移除含答案链接的区块。`toolathlon/BenchTasksCollv3`、`toolathlon/Annoy-DataSync` 等题目业务仓库及普通论文、Google 表单不在拒绝范围内。被拒绝的工具请求返回明确错误，整题仍可继续；日志用 `answer_material_blocked` 及策略版本记录拦截事件，不记录密钥或完整请求内容。
 
 模型工具请求禁止读取共享数据库作业历史：BigQuery `INFORMATION_SCHEMA.JOBS*`、Snowflake 系统 `QUERY_HISTORY*`，以及明确使用 BigQuery SDK/发现接口枚举作业的本地代码。正常业务 SQL、`TABLES`/`COLUMNS` 元数据查询不受此规则限制。初始化和评分不经过模型工具过滤。此规则不清空云端历史，也不保证阻止任意动态代码绕过检查直接请求云 API。
 

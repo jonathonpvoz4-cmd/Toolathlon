@@ -17,10 +17,10 @@ import re
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = 'toolathlon-answer-access-v4'
+VERSION = 'toolathlon-answer-access-v5'
 DENIED = 'Access denied: benchmark answer materials are not available during evaluation.'
 FILTERED = '[Benchmark answer sources were filtered from this tool result.]'
-_REPO_NAME = r'[\w.-]*toolathlon[\w.-]*'
+_REPO_NAME = r'(?:toolathlon|toolathlon[-_]gym|toolathlon-website|toolathlon-traj-website)'
 _REPOSITORY = re.compile(r'(?<![\w.-])[\w.-]+/' + _REPO_NAME + r'(?:\.git)?(?![\w.-])', re.I)
 _ANSWER_DOMAINS = {'autobenchaudit.com', 'toolathlon-traj.xyz', 'toolathlon.xyz'}
 _ANSWER_REPO_IDS = {'1067870538', '1175612051'}
@@ -166,17 +166,17 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
             return True
         parts = url.path.strip('/').split('/')
         if url.hostname in {'github.com', 'www.github.com', 'raw.githubusercontent.com'}:
-            if len(parts) >= 2 and 'toolathlon' in _normalized_name(parts[1]):
+            if len(parts) >= 2 and re.fullmatch(_REPO_NAME, parts[1].casefold().removesuffix('.git')):
                 return True
         elif url.hostname == 'api.github.com':
-            if len(parts) >= 3 and parts[0] == 'repos' and 'toolathlon' in _normalized_name(parts[2]):
+            if len(parts) >= 3 and parts[0] == 'repos' and re.fullmatch(_REPO_NAME, parts[2].casefold().removesuffix('.git')):
                 return True
             if len(parts) >= 2 and parts[0] == 'repositories' and parts[1] in _ANSWER_REPO_IDS:
                 return True
         elif url.hostname in {'huggingface.co', 'hf.co'}:
             dataset = parts[1:] if parts[:1] == ['api'] else parts
             if len(dataset) >= 3 and dataset[0] == 'datasets':
-                if ('toolathlon' in _normalized_name(dataset[2])
+                if (_normalized_name(dataset[2]) in {'toolathlon-trajectories', 'toolathlon-verified-trajectories'}
                         or re.fullmatch(r'annoy-pyedu-rs(?:-raw)?-(?:with-)?licenses?',
                                         _normalized_name(dataset[2]))
                         or '/'.join(dataset[1:3]).casefold() in _ANSWER_DATASETS):
