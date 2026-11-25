@@ -12,7 +12,8 @@ from scripts.n_run import execute_repetitions
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('succeeds', [True, False])
-async def test_lost_tool_sessions_use_one_deferred_environment_retry(tmp_path, monkeypatch, succeeds):
+@pytest.mark.parametrize('marker', ['HUGGINGFACE_MCP_TRANSPORT_FAILURE', 'HUB_TASK_TRANSPORT_FAILURE'])
+async def test_lost_tool_sessions_use_one_deferred_environment_retry(tmp_path, monkeypatch, succeeds, marker):
     from scripts.task_retry import deferred_retry_reason, selected_result
     scheduler = scheduler_class()(None, 2)
     calls = []
@@ -24,7 +25,7 @@ async def test_lost_tool_sessions_use_one_deferred_environment_retry(tmp_path, m
             result(directory)
         else:
             result(directory, None, 'fail', [{'role': 'user', 'content': 'task'}])
-            (directory/'run.log').write_text('HUGGINGFACE_MCP_TRANSPORT_FAILURE\n')
+            (directory/'run.log').write_text(marker + '\n')
 
     monkeypatch.setattr(scheduler, '_execute_task', execute)
     await execute_repetitions(['task'], 3, 'model', tmp_path, Path('config.json'), scheduler)

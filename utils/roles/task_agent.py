@@ -1076,6 +1076,9 @@ class TaskAgent:
                 
         except Exception as e:
             from utils.api_model.interrupted_stream import ModelOutputInterrupted
+            from utils.mcp.task_transport_error import FAILURE_MARKER, HubTaskTransportError
+            if isinstance(e, HubTaskTransportError):
+                self._debug_print(FAILURE_MARKER)
             if isinstance(e, ModelOutputInterrupted):
                 self.interrupted_model_output = e.partial_output
             # max-turn logic updates the status in the interaction loop

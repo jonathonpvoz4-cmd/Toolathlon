@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import logging
 import math
 import os
 import re
+import random
 import secrets
 import socket
 import uuid
@@ -14,11 +16,14 @@ from datetime import timedelta
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
+from time import monotonic, time
+from asyncio import sleep
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
 from urllib.parse import quote, urlsplit
 
 import httpx
+from utils.mcp.task_transport_error import FAILURE_MARKER, HubTaskTransportError
 from utils.mcp.hub_timeouts import (
     hub_http_timeout, HUB_CONTROL_TIMEOUT_SECONDS, HUB_STARTUP_TIMEOUT_SECONDS,
     transport_wait_seconds, discovery_timeout,
@@ -31,6 +36,8 @@ SHARED_SERVERS = frozenset({
     "rail_12306", "google_map", "howtocook", "scholarly",
     "yahoo-finance", "youtube", "youtube-transcript",
 })
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -263,6 +270,9 @@ class HubTaskServer(MCPServer):
         self.renewal: asyncio.Task | None = None
         self.entered = False
         self.failed = True
+        self.lease_ttl = 300.0
+        self.lease_deadline = 0.0
+        self.failure_reason = 'connection not active'
         self.cache_tools_list = config.get('cache_tools_list', True)
         self.tools: list[Tool] | None = None
         self.github_proxy = None
@@ -329,23 +339,71 @@ class HubTaskServer(MCPServer):
                     or data['path'] != f"/gateway/v1/tasks/{data['id']}"):
                 raise RuntimeError('Invalid Hub task registration response')
             self.connection = data
+            self.lease_ttl = 300.0
+            expires = data.get('expiresAt')
+            if isinstance(expires, (int, float)) and not isinstance(expires, bool) and math.isfinite(expires):
+                self.lease_ttl = max(0.0, expires / 1000 - time())
+            self.lease_deadline = monotonic() + self.lease_ttl
             self.renewal = asyncio.create_task(self._renew())
         except BaseException:
             await self.cleanup()
             raise
 
     async def _renew(self):
-        try:
-            while True:
-                await asyncio.sleep(120)
-                response = await self.http.put(self.settings.root + '/api/task-connections/' + self.connection['id'], headers=self.settings.headers, timeout=15)
-                if response.status_code != 200 or response.json().get('success') is not True:
-                    raise RuntimeError('Hub task lease renewal rejected')
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.failed = True
-            await self.bridge.unbind(self.binding)
+        delay = min(120.0, self.lease_ttl / 3)
+        failures = 0
+        while True:
+            await sleep(min(delay, max(0.0, self.lease_deadline - monotonic())))
+            remaining = self.lease_deadline - monotonic()
+            if remaining <= 0:
+                self._fail_lease('lease expired before renewal could succeed')
+                return
+            started = monotonic()
+            retry_after = 0.0
+            try:
+                # Only the idempotent lease PUT is retried, never a business call.
+                async with asyncio.timeout(min(15.0, remaining)):
+                    response = await self.http.put(
+                        self.settings.root + '/api/task-connections/' + self.connection['id'],
+                        headers=self.settings.headers, timeout=min(15.0, remaining))
+                payload = response.json() if response.status_code == 200 else None
+                if response.status_code == 200:
+                    if not isinstance(payload, dict) or payload.get('success') is not True:
+                        raise ValueError('Invalid Hub lease renewal response')
+                    self.lease_deadline = started + self.lease_ttl
+                    if failures:
+                        logger.info('Hub lease renewal recovered: server=%s connection=%s attempts=%d',
+                                    self.name, self.connection['id'], failures + 1)
+                    failures = 0
+                    delay = min(120.0, self.lease_ttl / 3)
+                    continue
+                reason = f'HTTP {response.status_code}'
+                if response.status_code not in {408, 429} and response.status_code < 500:
+                    self._fail_lease(reason)
+                    return
+                try:
+                    value = float(response.headers.get('Retry-After', '0'))
+                    if math.isfinite(value):
+                        retry_after = max(0.0, value)
+                except ValueError:
+                    pass
+            except (httpx.HTTPError, TimeoutError, ValueError) as error:
+                reason = type(error).__name__
+            failures += 1
+            logger.warning('Hub lease renewal failed: server=%s connection=%s reason=%s attempt=%d elapsed=%.1fs lease_remaining=%.1fs',
+                           self.name, self.connection['id'], reason, failures, monotonic() - started,
+                           max(0.0, self.lease_deadline - monotonic()))
+            delay = max(retry_after, min(30.0, 2.0 ** min(failures, 5)) * random.uniform(.8, 1.2))
+
+    def _fail_lease(self, reason):
+        self.failed = True
+        self.failure_reason = reason
+        logger.error('Hub task lease unavailable: server=%s connection=%s reason=%s',
+                     self.name, self.connection['id'], reason)
+
+    def _check_connection(self):
+        if self.failed or not self.connection or self.http is None:
+            raise HubTaskTransportError(f'{FAILURE_MARKER}: server={self.name}; {self.failure_reason}')
 
     async def cleanup(self):
         self.failed = True
@@ -374,8 +432,7 @@ class HubTaskServer(MCPServer):
                 self.github_proxy = None
 
     async def _request(self, operation: str, body: dict) -> Any:
-        if self.failed or not self.connection or self.http is None:
-            raise RuntimeError('Hub task connection unavailable')
+        self._check_connection()
         try:
             response = await self.http.post(self.settings.root + self.connection['path'] + '/' + operation,
                 headers={'Authorization': 'Bearer ' + self.connection['token']}, json=body,
@@ -389,12 +446,18 @@ class HubTaskServer(MCPServer):
                 'tool execution uses the configured local MCP deadline)'
             ) from None
         if response.status_code != 200:
+            if response.status_code == 403:
+                with contextlib.suppress(ValueError):
+                    detail = response.json()
+                    if isinstance(detail, dict) and detail.get('message') == 'Task connection unavailable':
+                        self._fail_lease('Hub rejected the task lease (HTTP 403)')
+                        self._check_connection()
             raise RuntimeError(f'Hub task request failed for {self.name} (HTTP {response.status_code})')
+        self._check_connection()
         return response.json()
 
     async def list_tools(self) -> list[Tool]:
-        if self.failed:
-            raise RuntimeError('Hub task connection unavailable')
+        self._check_connection()
         if self.tools is not None and self.cache_tools_list:
             return self.tools
         prefix = self.name + '_'

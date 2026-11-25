@@ -46,6 +46,18 @@ def build_agent_harness(root: str, workspace_prepared: bool) -> TaskAgent:
 
 
 class TaskAgentPreparedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lost_hub_lease_is_saved_as_environment_failure_for_retry(self):
+        from utils.mcp.task_transport_error import FAILURE_MARKER, HubTaskTransportError
+        with tempfile.TemporaryDirectory() as root:
+            agent = build_agent_harness(root, workspace_prepared=True)
+            agent.run_interaction_loop.side_effect = HubTaskTransportError('lease expired')
+            self.assertEqual(await agent.run(), TaskStatus.FAILED)
+            agent._debug_print.assert_any_call(FAILURE_MARKER)
+            agent.status_manager.update_running.assert_any_call('fail')
+            agent.run_interaction_loop.assert_awaited_once()
+            agent.save_results.assert_awaited_once()
+            agent.cleanup.assert_awaited_once()
+
     async def test_setup_timeout_remains_resumable_environment_failure(self):
         from scripts.containerized.agent_budget import run_with_budget
         with tempfile.TemporaryDirectory() as root:

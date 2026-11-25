@@ -235,6 +235,9 @@ async def my_invoke_mcp_tool(
     try:
         result = await server.call_tool(tool.name, json_data)
     except Exception as e:
+        from utils.mcp.task_transport_error import HubTaskTransportError
+        if isinstance(e, HubTaskTransportError):
+            raise
         logger.error(f"Error invoking MCP tool {tool.name}: {e}")
         raise AgentsException(f"Error invoking MCP tool {tool.name}: {e}") from e
 
