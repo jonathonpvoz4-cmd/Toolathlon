@@ -1,6 +1,7 @@
 from typing import List, Dict, Optional, Union, Any
 import asyncio
 import os
+import re
 import yaml
 from pathlib import Path
 
@@ -84,11 +85,30 @@ class MCPServerManager:
 
         # Process template variables in parameters
         params = self._process_config_params(config.get('params', {}))
+        if os.environ.get('TOOLATHLON_AGENT_PYTHON') and server_type == 'stdio':
+            # MCP's stdio SDK inherits only a small environment allow-list.
+            # Forward the pinned browser resources and writable agent caches.
+            runtime_env = {key: os.environ[key] for key in (
+                'UV_CACHE_DIR', 'UV_NO_SYNC', 'VIRTUAL_ENV', 'PLAYWRIGHT_BROWSERS_PATH',
+            ) if key in os.environ}
+            params['env'] = {**runtime_env, **(params.get('env') or {})}
+        if os.environ.get('TOOLATHLON_AGENT_PYTHON') and params.get('command') == 'uvx':
+            # Reuse the image's installed tools without writing to root's uv
+            # environment or resolving a different package for the agent UID.
+            args = list(params.get('args', []))
+            package = args[1] if args[:1] == ['--from'] else args[0] if args else ''
+            command_index = 2 if args[:1] == ['--from'] else 0
+            if len(args) > command_index and package:
+                normalized_package = re.sub(r'[-_.]+', '-', package).lower()
+                executable = Path('/root/.local/share/uv/tools') / normalized_package / 'bin' / args[command_index]
+                if executable.is_file():
+                    params['command'] = str(executable)
+                    params['args'] = args[command_index + 1:]
         
         # specialized preprocessing for playwright_with_chunk
         if server_name == 'playwright_with_chunk':
             # if the current user is root, then add --no-sandbox to the params
-            if os.geteuid() == 0:
+            if os.geteuid() == 0 or os.environ.get('TOOLATHLON_AGENT_PYTHON'):
                 params['args'].append('--no-sandbox')
 
         # Create server instance

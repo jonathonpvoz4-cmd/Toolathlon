@@ -105,6 +105,8 @@ def main() -> None:
     # consume_task_bundle unlinks the file before TaskRunner can initialize MCP
     # servers, local tools, or the model-backed agent.
     bundle = consume_task_bundle(args.bundle_file)
+    from scripts.containerized.agent_permissions import restrict_agent
+    restrict_agent(bundle)
     watchdog = AgentCleanupWatchdog()
     token = cleanup_watchdog.set(watchdog)
     try:

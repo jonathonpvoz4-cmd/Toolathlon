@@ -33,12 +33,16 @@ def test_service_ports_include_kind_api_but_exclude_task_owned_web_port(tmp_path
     assert 31124 not in ports
 
 
-def test_kind_bridge_uses_private_node_address_and_keeps_tls_validation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('separate_setup', [False, True])
+def test_kind_bridge_uses_private_node_address_and_keeps_tls_validation(tmp_path, monkeypatch, separate_setup):
     import yaml
     spec = importlib.util.spec_from_file_location('kind_bridge', Path(__file__).resolve().parents[1] / 'scripts/platform/kind_bridge.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module.socket, 'gethostname', lambda: 'task-container')
+    monkeypatch.delenv('TOOLATHLON_KIND_AGENT_CONTAINER', raising=False)
+    if separate_setup:
+        monkeypatch.setenv('TOOLATHLON_KIND_AGENT_CONTAINER', 'model-container')
     config = tmp_path/'config.yaml'
     config.write_text(yaml.safe_dump({'clusters': [{'name': 'kind-test', 'cluster': {
         'server': 'https://127.0.0.1:38123', 'certificate-authority-data': 'original-ca'}}]}))
@@ -61,7 +65,15 @@ def test_kind_bridge_uses_private_node_address_and_keeps_tls_validation(tmp_path
     assert cluster['tls-server-name'] == '127.0.0.1'
     assert cluster['certificate-authority-data'] == 'original-ca'
     assert 'insecure-skip-tls-verify' not in cluster
-    assert connected[0] == ['docker', 'network', 'connect', 'kind', 'task-container']
+    target = 'model-container' if separate_setup else 'task-container'
+    assert connected[0] == ['docker', 'network', 'connect', 'kind', target]
+    if separate_setup:
+        assert connected[1][:4] == ['docker', 'exec', '-d', target]
+        assert connected[1][-4:] == ['--forward', '31123', '--destination', '172.25.0.2']
+        assert connected[2][:3] == ['docker', 'exec', target]
+        assert connected[2][-2:] == ['--wait', '31123']
+        assert not spawned
+        return
     assert connected[1][-2:] == ['--wait', '31123']
     assert spawned[0][0][-4:] == ['--forward', '31123', '--destination', '172.25.0.2']
     # A long-lived forwarder must not keep preprocess.communicate() pipes open.

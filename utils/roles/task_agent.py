@@ -507,6 +507,8 @@ class TaskAgent:
         # Local FunctionTools keep their original callbacks but expose only
         # underscore aliases to the model.
         local_tools, local_name_aliases = alias_function_tools(local_tools)
+        from utils.answer_material_policy import protect_local_tools
+        local_tools = protect_local_tools(local_tools)
 
         # Prompt files are shared with other harnesses. Rewrite tool-name
         # references only in this OpenAI TaskAgent instance instead of editing
