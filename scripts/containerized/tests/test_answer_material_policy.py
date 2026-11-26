@@ -118,6 +118,52 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
         ]:
             self.assertFalse(protected_source(value), value)
 
+    async def test_confirmed_github_answer_sources_are_blocked(self):
+        from utils.answer_material_policy import request_denied
+        identities = [('HYZ17', 'Toolathlon-Official'), ('hkustnlp-cmyk', 'Toolathlon-mvp'),
+                      ('toolathlon-verified', 'LUFFY')]
+        for owner, repo in identities:
+            for source in [
+                f'https://github.com/{owner}/{repo}/blob/main/evaluation/main.py',
+                f'https://raw.githubusercontent.com/{owner}/{repo}/main/evaluation/main.py',
+                f'https://api.github.com/repos/{owner}/{repo}/contents/evaluation/main.py',
+                f'git clone https://github.com/{owner}/{repo}.git',
+                f'git clone git@github.com:{owner}/{repo}.git',
+                f'git clone ssh://git@github.com/{owner}/{repo}.git',
+                f'git clone git://github.com/{owner}/{repo}.git',
+                {'owner': owner, 'repo': repo, 'path': 'evaluation/main.py'},
+            ]:
+                with self.subTest(source=source):
+                    self.assertTrue(request_denied(source, 'get_file_contents'))
+            result = await filtered_output(json.dumps({'results': [
+                {'url': f'https://github.com/{owner}/{repo}', 'snippet': 'grading answer'},
+                {'url': 'https://cloud.google.com/logging', 'snippet': 'business documentation'},
+            ]}), 'search')
+            self.assertNotIn('grading answer', result)
+            self.assertIn('business documentation', result)
+
+    def test_precise_blacklist_preserves_business_paths_and_unlisted_repositories(self):
+        for source in [
+            'projects/toolathlon-eval-1790756214/logs/exam_log',
+            'https://logging.googleapis.com/v2/projects/toolathlon-eval-1790756214/logs/exam_log',
+            'gs://toolathlon-results/task-output.csv',
+            'https://storage.googleapis.com/toolathlon-results/task-output.csv',
+            'https://example.com/projects/toolathlon-eval-1790756214',
+            '/workspace/dumps/workspace/toolathlon-results/output.json',
+            'https://github.com/Toolathlon-Archive/LUFFY',
+            'https://github.com/toolathlon-verified/another-business-repo',
+            'https://github.com/another-owner/Toolathlon-mvp',
+            {'owner': 'other-owner', 'repo': 'myTOOLATHLONcopy'},
+            'https://github.com/Toolathlon-Archive/SimpleShopping',
+            'https://github.com/toolathlon/BenchTasksCollv3',
+            'https://api.github.com/repos/toolathlon/Annoy-DataSync/issues/1',
+            'https://github.com/org/normal-repo/blob/main/toolathlon-notes.md',
+            {'owner': 'toolathlon', 'repo': 'Annoy-DataSync'},
+            'https://huggingface.co/datasets/org/my-toolathlon-data',
+        ]:
+            with self.subTest(source=source):
+                self.assertFalse(protected_source(source))
+
     def test_python_variable_url_is_resolved_without_executing_code(self):
         from utils.answer_material_policy import request_denied
         for code in [

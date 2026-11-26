@@ -17,13 +17,21 @@ import re
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = 'toolathlon-answer-access-v6'
+VERSION = 'toolathlon-answer-access-v7'
 DENIED = 'Access denied: benchmark answer materials are not available during evaluation.'
 FILTERED = '[Benchmark answer sources were filtered from this tool result.]'
 _REPO_NAME = r'(?:toolathlon|toolathlon[-_]gym|toolathlon-website|toolathlon-traj-website)'
 _REPOSITORY = re.compile(r'(?<![\w.-])[\w.-]+/' + _REPO_NAME + r'(?:\.git)?(?![\w.-])', re.I)
 _ANSWER_DOMAINS = {'autobenchaudit.com', 'toolathlon-traj.xyz', 'toolathlon.xyz'}
 _ANSWER_REPO_IDS = {'1067870538', '1175612051'}
+_ANSWER_REPOSITORIES = {
+    'hyz17/toolathlon-official',
+    'hkustnlp-cmyk/toolathlon-mvp',
+    'toolathlon-verified/luffy',
+}
+_GIT_REMOTE = re.compile(
+    r'(?:git@github\.com:|(?:ssh|git)://(?:git@)?github\.com/)'
+    r'([\w.-]+)/([\w.-]+)', re.I)
 _ANSWER_DATASETS = {
     'chengze79/annoy-pyedu-rs-raw-license', 'chengze79/annoy-pyedu-rs-license',
     *(f'{owner}/{dataset}' for owner in (
@@ -35,6 +43,14 @@ _NON_REPO_PREFIXES = {'repos', 'users', 'orgs', 'organizations', 'workspace', 't
 _URL = re.compile(r'https?://[^\s"\x27<>\\]+', re.I)
 _SEARCH_ITEMS = re.compile(r'(?m)(?=^Title:\s|^\d+\.\s+(?:\*\*|\[))')
 logger = logging.getLogger(__name__)
+
+
+def _github_answer_repository(owner: str, repo: str) -> bool:
+    if not re.fullmatch(r'[\w.-]+', owner) or not re.fullmatch(r'[\w.-]+', repo):
+        return False
+    identity = owner.casefold() + '/' + repo.casefold().removesuffix('.git')
+    return bool(re.fullmatch(_REPO_NAME, repo.casefold().removesuffix('.git'))
+                or identity in _ANSWER_REPOSITORIES)
 
 
 def _shared_query_history(text: str) -> bool:
@@ -175,7 +191,7 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
     if isinstance(value, dict):
         owner = value.get('owner') or value.get('organization')
         repo = value.get('repo') or value.get('repository')
-        if isinstance(owner, str) and isinstance(repo, str) and protected_source(owner + '/' + repo):
+        if isinstance(owner, str) and isinstance(repo, str) and _github_answer_repository(owner, repo):
             return True
         return any(protected_source(item) for item in value.values())
     if isinstance(value, (list, tuple)):
@@ -194,6 +210,8 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
         for variant in _literal_variants(text):
             if variant != text and protected_source(variant, _depth + 1):
                 return True
+    if any(_github_answer_repository(*match.groups()) for match in _GIT_REMOTE.finditer(text)):
+        return True
     for match in _URL.finditer(text):
         try:
             url = urlsplit(match.group().rstrip(').,;]}'))
@@ -203,11 +221,11 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
         if any(host == domain or host.endswith('.' + domain) for domain in _ANSWER_DOMAINS):
             return True
         parts = url.path.strip('/').split('/')
-        if url.hostname in {'github.com', 'www.github.com', 'raw.githubusercontent.com'}:
-            if len(parts) >= 2 and re.fullmatch(_REPO_NAME, parts[1].casefold().removesuffix('.git')):
+        if host in {'github.com', 'www.github.com', 'raw.githubusercontent.com'}:
+            if len(parts) >= 2 and _github_answer_repository(parts[0], parts[1]):
                 return True
-        elif url.hostname == 'api.github.com':
-            if len(parts) >= 3 and parts[0] == 'repos' and re.fullmatch(_REPO_NAME, parts[2].casefold().removesuffix('.git')):
+        elif host == 'api.github.com':
+            if len(parts) >= 3 and parts[0] == 'repos' and _github_answer_repository(parts[1], parts[2]):
                 return True
             if len(parts) >= 2 and parts[0] == 'repositories' and parts[1] in _ANSWER_REPO_IDS:
                 return True
