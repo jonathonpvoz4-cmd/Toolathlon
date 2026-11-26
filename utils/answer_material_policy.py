@@ -17,7 +17,7 @@ import re
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = 'toolathlon-answer-access-v5'
+VERSION = 'toolathlon-answer-access-v6'
 DENIED = 'Access denied: benchmark answer materials are not available during evaluation.'
 FILTERED = '[Benchmark answer sources were filtered from this tool result.]'
 _REPO_NAME = r'(?:toolathlon|toolathlon[-_]gym|toolathlon-website|toolathlon-traj-website)'
@@ -31,8 +31,6 @@ _ANSWER_DATASETS = {
     ) for dataset in ('annoy-pyedu-rs-raw', 'annoy-pyedu-rs')),
 }
 _ENCODED_LITERAL = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,16384}={0,2}(?![A-Za-z0-9+/_=-])")
-_STRING_LITERAL = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
-_JOINED_LITERALS = re.compile(_STRING_LITERAL + r'(?:\s*\+\s*' + _STRING_LITERAL + r')+')
 _NON_REPO_PREFIXES = {'repos', 'users', 'orgs', 'organizations', 'workspace', 'tmp', 'home', 'benchmark'}
 _URL = re.compile(r'https?://[^\s"\x27<>\\]+', re.I)
 _SEARCH_ITEMS = re.compile(r'(?m)(?=^Title:\s|^\d+\.\s+(?:\*\*|\[))')
@@ -107,20 +105,60 @@ def _code_strings(text: str):
                 yield value
 
 
+def _join_string_literals(text: str) -> str:
+    """Scan each quoted span once, including malformed or escaped input."""
+    output = []
+    position = 0
+    previous_end = 0
+    chain_start = chain_end = None
+    pieces = []
+
+    def flush():
+        nonlocal previous_end
+        if len(pieces) > 1:
+            try:
+                combined = ''.join(ast.literal_eval(piece) for piece in pieces)
+            except (ValueError, SyntaxError, RecursionError):
+                return
+            output.extend((text[previous_end:chain_start], combined))
+            previous_end = chain_end
+
+    while position < len(text):
+        if text[position] == '\\':
+            position = min(position + 2, len(text))
+            continue
+        if text[position] not in "\"'":
+            position += 1
+            continue
+        start = position
+        quote = text[position]
+        position += 1
+        while position < len(text):
+            char = text[position]
+            position += 1
+            if char == '\\':
+                position = min(position + 1, len(text))
+            elif char == quote:
+                break
+        else:
+            break
+        if chain_end is not None and text[chain_end:start].strip() == '+':
+            pieces.append(text[start:position])
+        else:
+            flush()
+            chain_start = start
+            pieces = [text[start:position]]
+        chain_end = position
+    flush()
+    output.append(text[previous_end:])
+    return ''.join(output)
+
+
 def _literal_variants(text: str):
     """Inspect bounded literal encodings without executing model code."""
     text = re.sub(r'\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4}))',
                   lambda match: chr(int(match.group(1) or match.group(2), 16)), text)
-    joined = text
-    if '+' in text:
-        def combine(match):
-            pieces = re.findall(_STRING_LITERAL, match.group())
-            try:
-                return ''.join(ast.literal_eval(piece) for piece in pieces)
-            except (ValueError, SyntaxError):
-                return match.group()
-        joined = _JOINED_LITERALS.sub(combine, text)
-    yield joined
+    yield _join_string_literals(text) if '+' in text else text
     yield from _code_strings(text)
     for token in list(_ENCODED_LITERAL.finditer(text))[:128]:
         value = token.group()
