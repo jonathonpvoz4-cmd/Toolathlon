@@ -69,24 +69,35 @@ async def run_agent_phase(
     timeout_seconds: float | None = None,
 ) -> TaskStatus:
     """Hydrate trusted phase state and run the common agent lifecycle only."""
-    task_config = TaskConfig.from_resolved_dict(bundle["resolved_task_config"])
+    from utils.answer_material_policy import LICENSE_TASK, license_task_targets
+
+    resolved_config = bundle["resolved_task_config"]
+    task_config = TaskConfig.from_resolved_dict(resolved_config)
+    targets = None
+    if resolved_config["task_dir"].rstrip('/') == LICENSE_TASK:
+        identities = bundle.get('license_task_targets')
+        if not isinstance(identities, list) or len(identities) != 3 or not all(
+                isinstance(identity, str) for identity in identities):
+            raise ValueError('Prepared license task is missing its resource identities')
+        targets = frozenset(identities)
     mcp_config, agent_config, user_config = TaskRunner.load_configs(
         bundle["eval_config"]
     )
 
     token = stream_output_dir.set(task_config.task_root)
-    operation = TaskRunner.run_single_task(
-        task_config=task_config,
-        agent_config=agent_config,
-        user_config=user_config,
-        mcp_config=mcp_config,
-        debug=debug,
-        allow_resume=allow_resume,
-        manual=manual,
-        single_turn_mode=task_config.single_turn_mode,
-        workspace_prepared=True,
-    )
+    policy_token = license_task_targets.set(targets)
     try:
+        operation = TaskRunner.run_single_task(
+            task_config=task_config,
+            agent_config=agent_config,
+            user_config=user_config,
+            mcp_config=mcp_config,
+            debug=debug,
+            allow_resume=allow_resume,
+            manual=manual,
+            single_turn_mode=task_config.single_turn_mode,
+            workspace_prepared=True,
+        )
         if timeout_seconds is None:
             return await operation
         try:
@@ -95,6 +106,7 @@ async def run_agent_phase(
             print('Agent execution budget exhausted; continuing to evaluation', flush=True)
             return TaskStatus.INTERRUPTED
     finally:
+        license_task_targets.reset(policy_token)
         stream_output_dir.reset(token)
 
 

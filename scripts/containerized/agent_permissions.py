@@ -114,6 +114,8 @@ def restrict_agent(bundle: dict) -> None:
     home = Path('/tmp/toolathlon-agent')
     home.mkdir(mode=0o700, exist_ok=False)
     os.chown(home, AGENT_UID, AGENT_GID)
+    from scripts.containerized.kubernetes_access import prepare_kubernetes_access
+    prepare_kubernetes_access(bundle, home)
     stage_runtime_files(bundle, home)
     if (home / 'runtime').is_dir():
         _own_tree(home / 'runtime')
@@ -149,10 +151,6 @@ def restrict_agent(bundle: dict) -> None:
     # The pinned image's Python and installed MCP tools live below /root.
     # Permit traversal, not listing of /root or writes to its dependencies.
     os.chmod('/root', 0o711)
-    for path in Path('/workspace/deployment/k8s/configs').glob('*.yaml'):
-        if path.is_file() and not path.is_symlink():
-            path.chmod(path.stat().st_mode | stat.S_IROTH)
-
     # A writable package overlay lets model code install dependencies without
     # modifying the Python environment subsequently used by the evaluator.
     env_dir = home / 'venv'

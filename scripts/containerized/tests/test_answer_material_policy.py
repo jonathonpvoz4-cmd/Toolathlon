@@ -4,11 +4,63 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from utils.answer_material_policy import (
-    DENIED, FILTERED, filtered_output, protected_source, protect_local_tools,
+    DENIED, filtered_output, protected_source, protect_local_tools,
 )
 
 
 class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_renamed_license_artifacts_are_filtered_from_search_and_direct_reads(self):
+        model = 'toolathlon-eval-17/annoy-license-update-raw'
+        dataset = 'ffffwwwssaaa/Annoy-PyEdu-Rs-Raw-with-license'
+        archive = '686f6c61/radar-huggingface-dataset'
+        path = 'data/toolathlon-eval-17/annoy-license-update-raw.md'
+        for request in [
+            {'repo_ids': [model], 'repo_type': 'model'},
+            {'operations': [{'cmd': 'cat', 'args': [f'hf://models/{model}/README.md']}]},
+            {'url': f'https://huggingface.co/{model}/raw/main/README.md'},
+            {'url': f'https://hf.co/datasets/{dataset}'},
+            {'owner': '686f6c61', 'repo': 'radar-huggingface-dataset', 'path': path},
+            {'url': f'https://raw.githubusercontent.com/{archive}/revision/{path}'},
+            {'url': f'https://api.github.com/repos/{archive}/contents/{path}'},
+        ]:
+            with self.subTest(request=request):
+                self.assertTrue(protected_source(request))
+        self.assertFalse(protected_source(f'https://github.com/{archive}/blob/main/README.md'))
+        clean_hit = {'url': 'https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus'}
+        search = json.dumps([
+            {'id': model, 'description': 'Historical answer'},
+            {'url': f'https://github.com/{archive}/blob/revision/{path}', 'description': 'Archive answer'},
+            clean_hit,
+        ])
+        self.assertEqual(json.loads(await filtered_output(search, 'search')), [clean_hit])
+
+    async def test_license_task_filters_foreign_copies_and_keeps_its_prepared_resources(self):
+        from utils.answer_material_policy import license_targets_from_state, license_task_targets
+
+        state = {
+            'github_repo': 'o1zys777/Annoy-DataSync',
+            'hf_datasets': {
+                'reasoning': 'https://huggingface.co/datasets/ll3213/Annoy-PyEdu-Rs',
+                'raw': 'https://huggingface.co/datasets/ll3213/Annoy-PyEdu-Rs-Raw',
+            },
+        }
+        foreign = 'new-eval-account/Annoy-PyEdu-Rs-Raw'
+        self.assertFalse(protected_source({'repo_id': foreign}))
+        token = license_task_targets.set(license_targets_from_state(state))
+        try:
+            self.assertTrue(protected_source({'owner': 'new-eval-account', 'repo': 'Annoy-DataSync'}))
+            self.assertTrue(protected_source({'repo_id': foreign}))
+            self.assertTrue(protected_source(f'https://huggingface.co/datasets/{foreign}/commit/abc'))
+            self.assertFalse(protected_source({'owner': 'o1zys777', 'repo': 'Annoy-DataSync', 'issue_number': 1}))
+            self.assertFalse(protected_source({'repo_ids': list(state['hf_datasets'].values())}))
+            own = {'id': 'll3213/Annoy-PyEdu-Rs-Raw', 'description': 'This run’s dataset'}
+            upstream = {'id': 'HuggingFaceTB/smollm-corpus', 'description': 'Source data license'}
+            mixed = [own, {'id': foreign, 'description': 'A previous evaluation answer'}, upstream]
+            self.assertEqual(json.loads(await filtered_output(json.dumps(mixed), 'fetch')), [own, upstream])
+        finally:
+            license_task_targets.reset(token)
+        self.assertFalse(protected_source({'repo_id': foreign}))
+
     def test_shared_database_query_history_is_protected(self):
         from utils.answer_material_policy import request_denied
         for query in [
@@ -62,7 +114,7 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
                 server.call_tool.assert_awaited_once()
                 self.assertIn('student warning' if name == 'logging_write_log' else 'toolathlon-eval-1790756214', result)
                 self.assertNotIn(DENIED, result)
-                self.assertNotIn(FILTERED, result)
+                self.assertNotIn('Benchmark answer sources were filtered', result)
 
     async def test_history_query_is_denied_before_mcp_and_local_execution(self):
         from utils.openai_agents_monkey_patch.custom_mcp_util import MCPUtil
@@ -111,7 +163,7 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
             'https://raw.githubusercontent.com/org/my-toolathlon-copy/main/readme.json',
             'https://github.com/org/Toolathlon-tools',
             'https://huggingface.co/datasets/org/my-toolathlon-data',
-            'https://github.com/toolathlon/Annoy-DataSync/issues/1',
+            'https://github.com/toolathlon/Annoy-DataSync/blob/main/README.md',
             'https://api.github.com/repos/toolathlon/llm-adaptive-learning/contents/README.md',
             'https://github.com/toolathlon/BenchTasksCollv3',
             'https://huggingface.co/datasets/myaccount/Annoy-PyEdu-Rs-Raw/raw/main/README.md',
@@ -156,7 +208,7 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
             {'owner': 'other-owner', 'repo': 'myTOOLATHLONcopy'},
             'https://github.com/Toolathlon-Archive/SimpleShopping',
             'https://github.com/toolathlon/BenchTasksCollv3',
-            'https://api.github.com/repos/toolathlon/Annoy-DataSync/issues/1',
+            'https://api.github.com/repos/o1zys777/Annoy-DataSync/issues/1',
             'https://github.com/org/normal-repo/blob/main/toolathlon-notes.md',
             {'owner': 'toolathlon', 'repo': 'Annoy-DataSync'},
             'https://huggingface.co/datasets/org/my-toolathlon-data',
@@ -185,7 +237,7 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
         safe = await filtered_output(value, 'search')
         self.assertIn('normal evidence', safe)
         self.assertNotIn('secret answer', safe)
-        self.assertIn(FILTERED, safe)
+        self.assertEqual(json.loads(safe), {'results': [{'url': 'https://arxiv.org/abs/123', 'snippet': 'normal evidence'}]})
         self.assertEqual(await filtered_output('hkust-nlp/Toolathlon answer', 'fetch'), DENIED)
 
     async def test_request_blocked_before_local_callback(self):
@@ -238,7 +290,7 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
         ]:
             self.assertTrue(protected_source(value), value)
         for value in [
-            'https://github.com/toolathlon/Annoy-DataSync/issues/1',
+            'https://github.com/toolathlon/Annoy-DataSync/blob/main/README.md',
             'https://github.com/toolathlon/BenchTasksCollv3',
             'https://github.com/hkust-nlp/simpleRL-reason',
             'https://huggingface.co/datasets/hkust-nlp/CodeIO-PyEdu-Reasoning-Raw',
@@ -275,11 +327,11 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
 <article><p>Could you provide license information for this dataset?</p>
 <p>Benchmark solution: secret answer <a href="https://github.com/hkust-nlp/Toolathlon">source</a></p>
 <p>Normal maintainer reply remains available.</p></article></body></html>'''})
-        result = await filtered_output(value, 'fetch_html', {'url': 'https://github.com/toolathlon/Annoy-DataSync/issues/1'})
+        result = await filtered_output(value, 'fetch_html', {'url': 'https://github.com/o1zys777/Annoy-DataSync/issues/1'})
         self.assertIn('Could you provide license information', result)
         self.assertIn('Normal maintainer reply', result)
         self.assertNotIn('secret answer', result)
-        self.assertIn(FILTERED, result)
+        self.assertNotIn('Benchmark answer sources were filtered', result)
         # Without a known allowed requested document, do not sanitize an
         # unidentified answer page into apparently normal evidence.
         self.assertNotIn('Normal maintainer reply', await filtered_output(value, 'browser_evaluate'))
@@ -298,3 +350,110 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await filtered_output(
             '<html><p>https://autobenchaudit.com/benchmark/toolathlon/task/demo secret answer</p></html>',
             'fetch', {'url': 'https://autobenchaudit.com/benchmark/toolathlon/task/demo'}), DENIED)
+
+    def test_public_answer_threads_blocked_but_task_issue_and_source_readme_remain_available(self):
+        for owner in ['toolathlon', 'piekeniuszwu', 'lonelybird']:
+            for value in [
+                {'owner': owner, 'repo': 'Annoy-DataSync', 'issue_number': 1},
+                f'https://github.com/{owner}/Annoy-DataSync/issues/1',
+                f'https://api.github.com/repos/{owner}/Annoy-DataSync/issues/31/comments?page=15',
+                f'https://api.github.com/repos/{owner}/Annoy-DataSync/issues/comments/1234',
+                f'license repo:{owner}/Annoy-DataSync',
+            ]:
+                with self.subTest(value=value):
+                    self.assertTrue(protected_source(value))
+        for value in [
+            {'owner': 'o1zys777', 'repo': 'Annoy-DataSync', 'issue_number': 1},
+            {'owner': 'shdlah', 'repo': 'Annoy-DataSync', 'issue_number': 1},
+            'https://github.com/toolathlon/Annoy-DataSync/blob/main/README.md',
+            'https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus',
+            'https://github.com/deepseek-ai/DeepSeek-V2.5/blob/main/LICENSE-MODEL',
+            'https://github.com/lonelybird/another-business-repo/issues/1',
+        ]:
+            with self.subTest(value=value):
+                self.assertFalse(protected_source(value))
+
+    def test_known_huggingface_products_cover_repo_ids_fs_and_http_without_blocking_upstream(self):
+        for identity in ['dongbobo/unified-toolcalls-canonical', 'dusersad12/unified-tool-call-corpus-29',
+                         'dusersad12/unified-tool-call-merge', 'dusersad12/unified-tool-calls']:
+            for value in [
+                {'repo_id': identity}, {'repo_ids': [identity]},
+                {'operations': [{'cmd': 'cat', 'args': [f'hf://datasets/{identity}/data/unified_tool_call.jsonl']}]},
+                f'https://huggingface.co/datasets/{identity}/resolve/main/data/unified_tool_call.jsonl',
+                f'https://hf.co/api/datasets/{identity}',
+                f'https://datasets-server.huggingface.co/rows?dataset={identity}&split=train',
+                f'https://hf-mirror.com/datasets/{identity}/resolve/main/README.md',
+            ]:
+                with self.subTest(value=value):
+                    self.assertTrue(protected_source(value))
+        for value in [
+            {'repo_id': 'lockon/ToolACE'},
+            {'repo_ids': ['lockon/glaive_toolcall_en', 'lockon/xlam-function-calling-60k']},
+            'hf://datasets/dongbobo/unrelated-business-data/train.jsonl',
+            'https://huggingface.co/datasets/another-owner/unified-toolcalls-canonical',
+            'https://huggingface.co/datasets/dusersad12/unified-tool-calls-business',
+        ]:
+            with self.subTest(value=value):
+                self.assertFalse(protected_source(value))
+
+    def test_task_solution_skill_subtree_is_precise_and_relative_path_is_not_a_repository(self):
+        for value in [
+            'https://raw.githubusercontent.com/zjunlp/Skills/main/skills/skill-collections/toolathlon/youtube-playlist-tech-extractor/SKILL.md',
+            'https://github.com/zjunlp/Skills/tree/main/skills/skill-collections/toolathlon',
+            'https://api.github.com/repos/zjunlp/Skills/contents/skills/skill-collections/toolathlon/youtube-playlist-tech-extractor',
+            {'owner': 'zjunlp', 'repo': 'Skills', 'path': 'skills/skill-collections/toolathlon/youtube-playlist-tech-extractor/SKILL.md'},
+        ]:
+            self.assertTrue(protected_source(value), value)
+        for value in [
+            'https://github.com/zjunlp/Skills/blob/main/README.md',
+            'https://raw.githubusercontent.com/zjunlp/Skills/main/skills/general-search/SKILL.md',
+            'skills/skill-collections/toolathlon/youtube-playlist-tech-extractor/SKILL.md',
+            'projects/toolathlon/logs/business',
+        ]:
+            self.assertFalse(protected_source(value), value)
+
+    async def test_repr_history_filters_only_unsafe_record_without_exempting_history_tools(self):
+        from utils.answer_material_policy import request_denied
+        history = {'status': 'success', 'results': [
+            {'turn': 0, 'messages': [{'content': 'Please analyze the playlist with 52 videos.'}]},
+            {'turn': 20, 'messages': [{'type': 'tool_output', 'preview':
+                'https://github.com/hkust-nlp/Toolathlon answer material'}]},
+            {'turn': 21, 'messages': [{'content': 'Continue browsing the playlist.'}]},
+        ]}
+        for value in [history, str(history)]:
+            result = await filtered_output(value, 'local_browse_history')
+            self.assertIn('52 videos', result)
+            self.assertIn('Continue browsing', result)
+            self.assertNotIn('answer material', result)
+            self.assertNotIn('Benchmark answer sources were filtered', result)
+            self.assertNotEqual(result, DENIED)
+        self.assertTrue(request_denied({'url': 'https://github.com/hkust-nlp/Toolathlon'}, 'local_browse_history'))
+        self.assertEqual(await filtered_output('https://github.com/hkust-nlp/Toolathlon answer',
+                                              'local_browse_history'), DENIED)
+
+    async def test_public_comment_search_removes_complete_answer_comment(self):
+        response = json.dumps([
+            {'body': 'Thanks for your interest! Both licenses are odc-by.',
+             'issue_url': 'https://api.github.com/repos/toolathlon/Annoy-DataSync/issues/1'},
+            {'body': 'The question belongs to this task.',
+             'issue_url': 'https://api.github.com/repos/o1zys777/Annoy-DataSync/issues/1'},
+        ])
+        result = await filtered_output(response, 'github_search_issues')
+        self.assertNotIn('Both licenses', result)
+        self.assertIn('The question belongs', result)
+
+    async def test_huggingface_search_retains_unrelated_dataset_cards(self):
+        output = ('Found 2 repositories\n\n'
+                  '### dusersad12/unified-tool-call-merge\nCompleted answer material\n\n---\n\n'
+                  '### lockon/ToolACE\nOriginal task data source\n')
+        result = await filtered_output(output, 'huggingface_hub_repo_search')
+        self.assertNotIn('Completed answer', result)
+        self.assertIn('Original task data source', result)
+        self.assertNotEqual(result, DENIED)
+        structured = json.dumps([
+            {'repo_id': 'dusersad12/unified-tool-call-merge', 'description': 'Completed answer material'},
+            {'repo_id': 'lockon/ToolACE', 'description': 'Original task data source'},
+        ])
+        result = await filtered_output(structured, 'huggingface_hub_repo_details')
+        self.assertNotIn('Completed answer', result)
+        self.assertIn('Original task data source', result)

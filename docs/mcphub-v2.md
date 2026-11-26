@@ -209,9 +209,13 @@ Hugging Face SDK 在 Hub 模式下的 GET / HEAD 读取使用至少 120 秒上�
 
 评分产物保护器暂存并恢复评分脚本、参考答案、中文答案目录和含参考输出的单元测试目录。评分前恢复可信文件，并保护轨迹及评分检查点，保留任务需要的后台服务。此流程不改题目内容或评分条件，不需要另建评分镜像，也不修改 MCPHub。
 
+模型阶段不开放公共集群管理凭据。不使用 `k8s` 的题目不提供 kubeconfig；Kubernetes 题目使用本题独立的受限身份，预处理和评分继续使用原管理凭据。安全审计只读已有资源；其他 Kubernetes 题允许操作业务命名空间内的工作负载、日志、端口转发和 Helm 资源，但不允许修改命名空间安全标签、RBAC、系统命名空间或节点代理。业务命名空间对新 Pod 执行 Kubernetes 1.27 baseline 安全准入，禁止特权容器、节点目录挂载和主机命名空间；已有安全审计样本保持原样。PR 预览题所需的 `pr-preview-123` 命名空间由可信准备阶段预先创建。工作区内残留的 kubeconfig 使用受限身份替换，不改任务源文件及评分逻辑。
+
 模型可见的 MCP 与本地工具另有答案来源策略：拒绝仓库名精确匹配 `Toolathlon`、`toolathlon_gym`/`toolathlon-gym`、`toolathlon-website`、`toolathlon-traj-website` 的已知答案来源、已知审计网站、轨迹网站及其他参与者的同题许可证成品；组织名或业务资源路径包含 `toolathlon` 不会单独触发，GCP `projects/toolathlon-eval-…` 路径正常放行。检查常见 Base64、百分号编码、字面量拼接及可静态解析的 Python 变量/f-string 地址；规则位于 `utils/answer_material_policy.py`。搜索结果移除对应的整条命中，避免留下无来源的答案片段；明确请求的合法 HTML 文档可保留正常正文并移除含答案链接的区块。`toolathlon/BenchTasksCollv3`、`toolathlon/Annoy-DataSync` 等题目业务仓库及普通论文、Google 表单不在拒绝范围内。被拒绝的工具请求返回明确错误，整题仍可继续；日志用 `answer_material_blocked` 及策略版本记录拦截事件，不记录密钥或完整请求内容。
 
 模型工具请求禁止读取共享数据库作业历史：BigQuery `INFORMATION_SCHEMA.JOBS*`、Snowflake 系统 `QUERY_HISTORY*`，以及明确使用 BigQuery SDK/发现接口枚举作业的本地代码。正常业务 SQL、`TABLES`/`COLUMNS` 元数据查询不受此规则限制。初始化和评分不经过模型工具过滤。此规则不清空云端历史，也不保证阻止任意动态代码绕过检查直接请求云 API。
+
+公开成品名单还覆盖已确认的 `Annoy-DataSync` 历史答案讨论、指定 HuggingFace 合并成品及配套副本，以及 `zjunlp/Skills` 的 `skills/skill-collections/toolathlon/` 目录。名单和适用范围集中在 `utils/answer_material_policy.py`，不封整个账号或所有同名数据集；本题自己的 Issue、原始数据源和正常业务 SDK 调用仍可使用。过滤包含禁用来源的历史、评论或搜索结果时，保留其他正常记录，不无条件豁免历史工具。
 
 该来源策略不是任意代码的网络沙箱，不能保证拦截未知镜像站、短链接或动态构造的远端答案来源。上述权限隔离适用于默认的 `run_single_containerized.sh` 分阶段流程，不将直接运行 `main.py` 或 legacy 模式声明为同等隔离。修改后需重建并使用新的 Toolathlon 评测镜像；已运行的任务容器不自动更新。
 
