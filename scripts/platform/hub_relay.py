@@ -144,9 +144,9 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
             headers['X-MCPHub-Target'] = hub.workspace
         elif workspace_prefix and phase != 'agent' and method in {'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'}:
             _, service, binding = workspace_prefix.groups()
-            # Reset reads the template and cleans the evaluation parent before copying.
+            # Both trusted stages use the source and evaluation Notion accounts.
             if (service == 'notion' and binding in {'prepare', 'evaluate'}
-                    and binding != phase and not (phase == 'prepare' and binding == 'evaluate')):
+                    and phase not in {'prepare', 'evaluate'}):
                 raise web.HTTPForbidden()
             if phase == 'tool' and service.casefold() in {'bigquery', 'google-cloud'}:
                 resource = unquote(raw_path[len(workspace_prefix[1]):]).rstrip('/')

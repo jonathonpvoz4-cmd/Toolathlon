@@ -1,3 +1,8 @@
+import asyncio
+import json
+import sys
+import types
+
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
@@ -7,7 +12,53 @@ from scripts.platform.hub_relay import HubSettings, hub_capability, install_hub_
 
 
 @pytest.mark.asyncio
-async def test_notion_reset_can_use_both_accounts_without_granting_model_access():
+async def test_notion_http_client_credentials_reach_both_trusted_stages(monkeypatch, tmp_path):
+    from utils.mcp.workspace_http import notion_requests
+
+    (tmp_path / 'hub-account-values.json').write_text(json.dumps({
+        'notion_integration_key': 'source-fixture',
+        'notion_integration_key_eval': 'evaluation-fixture',
+    }))
+    monkeypatch.setitem(sys.modules, 'configs', types.SimpleNamespace(__path__=[str(tmp_path)]))
+    observed = []
+
+    async def handler(request):
+        observed.append((request.path, request.headers['X-MCPHub-Stage']))
+        assert request.headers['Authorization'] == 'Bearer hub-secret'
+        return web.json_response({'results': []})
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            for name, value in {
+                'MCP_TOOL_TRANSPORT': 'hub', 'MCPHUB_URL': str(client.make_url('/hub')),
+                'MCPHUB_RUN_ID': 'runner', 'MCPHUB_RUN_TOKEN': 'run-secret',
+                'MCPHUB_CATALOG': 'toolathlon', 'MCPHUB_TARGET': 'account-a',
+            }.items():
+                monkeypatch.setenv(name, value)
+            for phase in ['prepare', 'evaluate']:
+                monkeypatch.setenv('MCPHUB_TOKEN', hub_capability(
+                    'runner-secret', phase, 'finalpool/notion-movies'))
+                for key, binding in [('source-fixture', 'prepare'), ('evaluation-fixture', 'evaluate')]:
+                    for method, path in [('GET', '/v1/blocks/page/children'),
+                                         ('POST', '/v1/search'), ('POST', '/v1/databases/database/query')]:
+                        response = await asyncio.to_thread(
+                            notion_requests.request, method, 'https://api.notion.com' + path,
+                            headers={'Authorization': 'Bearer ' + key}, timeout=5)
+                        assert response.status_code == 200
+                        assert observed[-1] == (
+                            f'/api/workspace-runs/runner/http/notion/{binding}{path}', phase)
+
+
+@pytest.mark.asyncio
+async def test_notion_trusted_stages_can_use_both_accounts_without_granting_model_access():
     observed = []
 
     async def handler(request):
@@ -26,7 +77,7 @@ async def test_notion_reset_can_use_both_accounts_without_granting_model_access(
         async with TestClient(TestServer(app)) as client:
             for phase, bindings in {
                 'prepare': {'prepare', 'evaluate'},
-                'evaluate': {'evaluate'},
+                'evaluate': {'prepare', 'evaluate'},
                 'agent': set(),
                 'tool': set(),
             }.items():
