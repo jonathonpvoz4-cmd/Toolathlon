@@ -7,6 +7,46 @@ from scripts.platform.hub_relay import HubSettings, hub_capability, install_hub_
 
 
 @pytest.mark.asyncio
+async def test_notion_reset_can_use_both_accounts_without_granting_model_access():
+    observed = []
+
+    async def handler(request):
+        observed.append((request.method, request.path, request.headers['X-MCPHub-Stage']))
+        return web.json_response({'results': []})
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            for phase, bindings in {
+                'prepare': {'prepare', 'evaluate'},
+                'evaluate': {'evaluate'},
+                'agent': set(),
+                'tool': set(),
+            }.items():
+                headers = {'Authorization': 'Bearer ' + hub_capability(
+                    'runner-secret', phase, 'finalpool/notion-movies'),
+                    'X-MCPHub-Stage': 'prepare'}
+                for binding in ['prepare', 'evaluate']:
+                    for method in ['GET', 'POST', 'PATCH', 'DELETE']:
+                        before = len(observed)
+                        path = f'/hub/api/workspace-runs/runner/http/notion/{binding}/v1/blocks/parent/children'
+                        async with client.request(method, path, headers=headers, json={}) as response:
+                            assert response.status == (200 if binding in bindings else 403)
+                            await response.read()
+                        if binding in bindings:
+                            assert observed[-1] == (method, path.removeprefix('/hub'), phase)
+                        else:
+                            assert len(observed) == before
+
+
+@pytest.mark.asyncio
 async def test_hub_relay_preserves_tool_lifecycle_without_exposing_hub_credentials():
     observed = []
 
