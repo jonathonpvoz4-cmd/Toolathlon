@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 
-TASK_BUNDLE_SCHEMA_VERSION = 2
+from scripts.containerized.task_bundle_schema import TASK_BUNDLE_SCHEMA_VERSION
 
 
 def read_json_file(path: str) -> dict:

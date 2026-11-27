@@ -309,6 +309,24 @@ fi
 
 
 # Add environment variables for TOOLATHLON_OPENAI from host
+if [[ -n "${TOOLATHLON_PLATFORM_RUN_ID:-}" ]]; then
+    : "${TOOLATHLON_MODEL_RELAY_URL:?Platform tasks require the runner model relay}"
+    : "${TOOLATHLON_HUB_RELAY_URL:?Platform tasks require the runner Hub relay}"
+    if [ "$containerized_mode" != "phased" ]; then
+        echo "Platform tasks require phased execution" >&2
+        exit 1
+    fi
+    TOOLATHLON_OPENAI_BASE_URL="$TOOLATHLON_MODEL_RELAY_URL"
+    TOOLATHLON_OPENAI_API_KEY=$(.venv/bin/python -m scripts.platform.model_relay "$task_instance_id")
+    export TOOLATHLON_OPENAI_BASE_URL TOOLATHLON_OPENAI_API_KEY
+    MCPHUB_URL="$TOOLATHLON_HUB_RELAY_URL"
+    MCPHUB_TOKEN=$(.venv/bin/python -m scripts.platform.hub_relay agent "$MCPHUB_TASK_ID")
+    MCPHUB_RUN_TOKEN=runner-managed
+    export MCPHUB_URL MCPHUB_TOKEN MCPHUB_RUN_TOKEN
+    unset SERPER_API_URL SERPER_API_KEY
+    START_CONTAINER_ARGS+=(--label "toolathlon.task-id=$MCPHUB_TASK_ID")
+    START_CONTAINER_ARGS+=(--env TOOLATHLON_PRIVATE_TOOLS=1)
+fi
 for envarg in "${EXTRA_ENV_ARGS[@]}"; do
     START_CONTAINER_ARGS+=("$envarg")
 done
@@ -319,7 +337,7 @@ for hub_env in MCP_TOOL_TRANSPORT MCPHUB_URL MCPHUB_TOKEN MCPHUB_CATALOG MCPHUB_
         START_CONTAINER_ARGS+=("--env" "$hub_env")
     fi
 done
-for platform_env in TOOLATHLON_CALLBACK_BASE_URL TOOLATHLON_REAL_BASE_URL TOOLATHLON_REAL_API_KEY TOOLATHLON_PLATFORM_RUN_ID; do
+for platform_env in TOOLATHLON_CALLBACK_BASE_URL TOOLATHLON_MODEL_RELAY_URL TOOLATHLON_PLATFORM_RUN_ID; do
     if [[ -v "$platform_env" ]]; then START_CONTAINER_ARGS+=("--env" "$platform_env"); fi
 done
 START_CONTAINER_ARGS+=("--env" "TOOLATHLON_PLATFORM_TASK_ID=$task_instance_id")
@@ -522,20 +540,6 @@ $CONTAINER_RUNTIME cp "$TASK_SOURCE" "$CONTAINER_NAME:/workspace/tasks/$TARGET_P
 
 echo "✓ File copying completed"
 
-# Step 2.5.0.1: Copy /mnt/djc/env.json into container
-# utils/aux_tools/ai_webpage_summary.py opens this file via an absolute
-# path, so the container needs the same /mnt/djc/env.json as the host.
-echo ""
-echo "Step 2.5.0.1: Copying /mnt/djc/env.json to container..."
-HOST_ENV_JSON="/mnt/djc/env.json"
-if [ -f "$HOST_ENV_JSON" ]; then
-    $CONTAINER_RUNTIME exec "$CONTAINER_NAME" mkdir -p "/mnt/djc"
-    $CONTAINER_RUNTIME cp "$HOST_ENV_JSON" "$CONTAINER_NAME:/mnt/djc/env.json"
-    echo "✓ /mnt/djc/env.json copied to container"
-else
-    echo "  Warning: ${HOST_ENV_JSON} not found on host, skipping"
-fi
-
 # Step 2.5.1: Upgrade mcp-remote inside the container
 echo ""
 echo "Step 2.5.1: Upgrading mcp-remote to 0.1.26..."
@@ -627,13 +631,22 @@ fi
 # Normal runs append every phase to the same run.log. Quickstart keeps the
 # existing interactive TTY behavior.
 run_container_phase() {
+    local phase="$1"
+    shift
+    local -a routing=()
+    if [[ -n "${TOOLATHLON_HUB_RELAY_URL:-}" && "$phase" != "agent" && "$phase" != "tool" ]]; then
+        local MCPHUB_TOKEN
+        MCPHUB_TOKEN=$(.venv/bin/python -m scripts.platform.hub_relay "$phase" "$MCPHUB_TASK_ID") || return
+        export MCPHUB_TOKEN
+        routing=(--env MCPHUB_TOKEN)
+    fi
     if [ "$runmode" = "quickstart" ]; then
-        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" -t "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
+        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" -t "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
     elif [ "$parent_captures_run_log" = "1" ]; then
         # run_parallel.py already owns run.log and captures this stdout stream.
-        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
+        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
     else
-        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@" >> "$run_log_path" 2>&1
+        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@" >> "$run_log_path" 2>&1
     fi
 }
 
@@ -681,7 +694,7 @@ fi
 if [ "$containerized_mode" = "legacy" ]; then
     echo "Executing legacy one-shot task flow..."
     set +e
-    run_container_phase \
+    run_container_phase tool \
         uv run main.py \
         --eval_config "$eval_config" \
         --task_dir "$task_dir_arg" \
@@ -728,10 +741,6 @@ with open(sys.argv[1], "w") as stream: stream.write("\n".join(values)+"\n")
             $CONTAINER_RUNTIME cp "$HOST_MODEL_PARAMS_FILE" "$SETUP_CONTAINER_NAME:$CONTAINER_MODEL_PARAMS_FILE"
         fi
         $CONTAINER_RUNTIME exec "$SETUP_CONTAINER_NAME" bash -c "$copy_config_cmd"
-        if [ -f "$HOST_ENV_JSON" ]; then
-            $CONTAINER_RUNTIME exec "$SETUP_CONTAINER_NAME" mkdir -p /mnt/djc
-            $CONTAINER_RUNTIME cp "$HOST_ENV_JSON" "$SETUP_CONTAINER_NAME:/mnt/djc/env.json"
-        fi
         if [ -n "${TOOLATHLON_TASK_NETWORK:-}" ]; then
             $CONTAINER_RUNTIME exec "$SETUP_CONTAINER_NAME" /workspace/.venv/bin/python /workspace/scripts/platform/kind_bridge.py --install
         fi
@@ -747,7 +756,7 @@ with open(sys.argv[1], "w") as stream: stream.write("\n".join(values)+"\n")
     echo "Step 3.1: Running preprocess..."
     for PREPROCESS_ATTEMPT in 1 2; do
       set +e
-      run_container_phase \
+      run_container_phase prepare \
         uv run python -m scripts.decoupled.container_preprocess \
         --eval_config "$eval_config" \
         --task_dir "$task_dir_arg" \
@@ -781,9 +790,10 @@ with open(sys.argv[1], "w") as stream: stream.write("\n".join(values)+"\n")
     PREPROCESS_CONTAINER=""
     uv run python -c '
 import json, posixpath, sys
+from scripts.containerized.task_bundle_schema import TASK_BUNDLE_SCHEMA_VERSION
 with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
     bundle = json.load(bundle_file)
-if bundle.get("schema_version") != 2 or not isinstance(bundle.get("resolved_task_config"), dict):
+if bundle.get("schema_version") != TASK_BUNDLE_SCHEMA_VERSION or not isinstance(bundle.get("resolved_task_config"), dict):
     raise SystemExit("preprocess produced an incomplete trusted task bundle")
 container_paths = bundle.get("container_paths")
 task_root = container_paths.get("task_root") if isinstance(container_paths, dict) else None
@@ -821,11 +831,21 @@ with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
     fi
 
     echo "Step 3.3: Running prepared agent..."
+    if [[ -n "${TOOLATHLON_HUB_RELAY_URL:-}" ]]; then
+        stage_trusted_bundle
+        MCPHUB_TOKEN=$(.venv/bin/python -m scripts.platform.hub_relay tool "$MCPHUB_TASK_ID") \
+            "$CONTAINER_RUNTIME" exec -d --env MCPHUB_TOKEN "$CONTAINER_NAME" \
+            /workspace/.venv/bin/python -m scripts.containerized.private_mcp \
+            --bundle_file "$CURRENT_CONTAINER_BUNDLE"
+        CURRENT_CONTAINER_BUNDLE=""
+        "$CONTAINER_RUNTIME" exec "$CONTAINER_NAME" timeout 20 bash -c \
+            'until [ -f /run/toolathlon-tools/ready ]; do sleep .1; done'
+    fi
     AGENT_TIMEOUT_SECONDS=$(( ${TOOLATHLON_TASK_TIMEOUT:-36000} - SECONDS ))
     if [ "$AGENT_TIMEOUT_SECONDS" -lt 1 ]; then AGENT_TIMEOUT_SECONDS=1; fi
     stage_trusted_bundle
     set +e
-    run_container_phase \
+    run_container_phase agent \
         uv run python -m scripts.containerized.container_agent \
         --bundle_file "$CURRENT_CONTAINER_BUNDLE" \
         --timeout-seconds "$AGENT_TIMEOUT_SECONDS" \
@@ -833,6 +853,11 @@ with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
     AGENT_EXIT_CODE=$?
     set -e
     discard_container_bundle
+    if [[ -n "${TOOLATHLON_HUB_RELAY_URL:-}" ]]; then
+        "$CONTAINER_RUNTIME" exec "$CONTAINER_NAME" touch /run/toolathlon-tools/stop
+        "$CONTAINER_RUNTIME" exec "$CONTAINER_NAME" timeout 30 bash -c \
+            'until [ -f /run/toolathlon-tools/stopped ]; do sleep .1; done'
+    fi
     if [ "$AGENT_EXIT_CODE" -eq 0 ]; then
         echo "✓ Agent completed successfully"
     else
@@ -857,7 +882,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
     echo "Step 3.5: Running evaluation with trusted config..."
     stage_trusted_bundle
     set +e
-    run_container_phase \
+    run_container_phase evaluate \
         uv run python -m scripts.decoupled.container_eval \
         --bundle_file "$CURRENT_CONTAINER_BUNDLE" \
         --require_resolved_task_config \

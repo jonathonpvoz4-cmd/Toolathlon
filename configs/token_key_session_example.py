@@ -11,7 +11,8 @@ else:
     print("No google credentials file found! This is only expected in quickstart mode!")
     google_credentials_filename = None
 
-if google_credentials_filename is not None:
+if (google_credentials_filename is not None
+        and not (os.environ.get('TOOLATHLON_PRIVATE_TOOLS') == '1' and os.geteuid() == 65532)):
     with open(google_credentials_filename, "r") as f:
         google_credentials = json.load(f)
 else:

@@ -50,16 +50,16 @@ def _own_tree(root: Path) -> None:
             os.chown(path, AGENT_UID, AGENT_GID, follow_symlinks=False)
 
 
-def stage_home_resources(home: Path, original_home: Path) -> None:
+def stage_home_resources(home: Path, original_home: Path, *, account_tools_private=False) -> None:
     """Retain the runtime caches prepared by run_single_containerized.sh."""
-    for name in ['.gmail-mcp', '.calendar-mcp', '.mcp-auth']:
+    for name in ([] if account_tools_private else ['.gmail-mcp', '.calendar-mcp', '.mcp-auth']):
         source = original_home / name
         if source.is_dir() and not source.is_symlink():
             destination = home / name
             shutil.copytree(source, destination, symlinks=True)
             _own_tree(destination)
     source = original_home / '.gitconfig'
-    if source.is_file() and not source.is_symlink():
+    if not account_tools_private and source.is_file() and not source.is_symlink():
         shutil.copyfile(source, home / '.gitconfig')
         os.chown(home / '.gitconfig', AGENT_UID, AGENT_GID)
     parameters = os.environ.get('TOOLATHLON_MODEL_PARAMS_FILE')
@@ -84,6 +84,40 @@ def prepare_excel_log(path: Path) -> None:
         os.close(descriptor)
 
 
+def protect_account_configs(root: Path) -> None:
+    """Expose only the configuration code and server schemas the agent imports."""
+    if root.is_symlink() or root.stat().st_uid != 0:
+        raise RuntimeError('Account configuration must be root-owned')
+    root.chmod(0o755)
+    readable_modules = {'global_configs.py', 'token_key_session.py', 'token_key_session_example.py',
+                        'ports_config.yaml'}
+    for path in root.iterdir():
+        if path.is_symlink():
+            # Credential links resolve into root-only directories.
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise RuntimeError('Account configuration link leaves its directory')
+            continue
+        if path.name == 'mcp_servers' and path.is_dir():
+            path.chmod(0o755)
+        elif path.name in readable_modules and path.is_file():
+            path.chmod(0o644)
+        else:
+            os.chown(path, 0, 0)
+            path.chmod(0o700 if path.is_dir() else 0o600)
+
+
+def protect_test_materials(root: Path) -> None:
+    """Keep harness test fixtures outside the model's readable source tree."""
+    for base in (root / 'scripts', root / 'utils', root / 'tests'):
+        if not base.is_dir():
+            continue
+        directories = [base] if base.name == 'tests' else list(base.rglob('tests'))
+        for directory in directories:
+            if directory.is_symlink() or directory.stat().st_uid != 0:
+                raise RuntimeError('Harness tests must be root-owned')
+            directory.chmod(0o700)
+
+
 def restrict_agent(bundle: dict) -> None:
     """Called after consuming the private bundle, before any tools are started.
 
@@ -93,6 +127,7 @@ def restrict_agent(bundle: dict) -> None:
     if os.geteuid() != 0:
         raise RuntimeError('The phased agent requires a root-owned task container')
     config = bundle['resolved_task_config']
+    protect_test_materials(Path('/workspace'))
     output = Path(config['task_root']).resolve(strict=True)
     workspace = Path(config['agent_workspace']).resolve(strict=True)
     if not output.is_relative_to('/workspace/dumps') or workspace != output / 'workspace':
@@ -116,10 +151,16 @@ def restrict_agent(bundle: dict) -> None:
     os.chown(home, AGENT_UID, AGENT_GID)
     from scripts.containerized.kubernetes_access import prepare_kubernetes_access
     prepare_kubernetes_access(bundle, home)
-    stage_runtime_files(bundle, home)
+    account_tools_private = os.environ.get('TOOLATHLON_PRIVATE_TOOLS') == '1'
+    if account_tools_private:
+        tokens = config.get('local_token_key_session') or {}
+        config['local_token_key_session'] = {key: tokens[key] for key in ('kubeconfig_path', 'timezone')
+                                             if key in tokens}
+    else:
+        stage_runtime_files(bundle, home)
     if (home / 'runtime').is_dir():
         _own_tree(home / 'runtime')
-    stage_home_resources(home, Path.home())
+    stage_home_resources(home, Path.home(), account_tools_private=account_tools_private)
     # Inputs have already been copied into workspace; the original task source
     # can also contain setup data and unlisted reference copies. The resolved
     # bundle means the prepared agent no longer needs to open that source tree.
@@ -140,13 +181,23 @@ def restrict_agent(bundle: dict) -> None:
             else:
                 os.chown(path, 0, 0)
                 path.chmod(0o600)
-    for name in ['configs/.mcp-auth', 'configs/.hub-oauth']:
-        path = Path('/workspace') / name
-        if path.is_dir():
-            _own_tree(path)
-    for path in Path('/workspace/configs').rglob('*'):
-        if not path.is_symlink():
-            path.chmod(path.stat().st_mode | (0o005 if path.is_dir() else stat.S_IROTH))
+    configs = Path('/workspace/configs')
+    if account_tools_private:
+        protect_account_configs(configs)
+        for directory in (Path('/root') / name for name in ('.gmail-mcp', '.calendar-mcp', '.mcp-auth')):
+            if directory.is_dir() and not directory.is_symlink():
+                directory.chmod(0o700)
+        gitconfig = Path('/root/.gitconfig')
+        if gitconfig.is_file() and not gitconfig.is_symlink():
+            gitconfig.chmod(0o600)
+    else:
+        for name in ('.mcp-auth', '.hub-oauth'):
+            path = configs / name
+            if path.is_dir():
+                _own_tree(path)
+        for path in configs.rglob('*'):
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode | (0o005 if path.is_dir() else stat.S_IROTH))
 
     # The pinned image's Python and installed MCP tools live below /root.
     # Permit traversal, not listing of /root or writes to its dependencies.

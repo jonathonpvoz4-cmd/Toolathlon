@@ -165,12 +165,14 @@ def materialize(root: Path, credentials: dict):
     write_private(root/'configs/hub-http-routes.json', json.dumps(credentials.get('http', [])))
     write_private(root/'configs/token_key_session.py', '''# Generated inside one private run snapshot; never copied into the source repository.
 import json
+import os
 from pathlib import Path
 from configs.token_key_session_example import all_token_key_session
-all_token_key_session.update(json.loads(Path(__file__).with_name("hub-account-values.json").read_text()))
-for field in ("google_oauth2_credentials_path", "google_oauth2_token_path"):
-    if Path("configs/.hub-oauth/google_credentials.json").exists():
-        all_token_key_session[field] = "configs/.hub-oauth/google_credentials.json"
+if not (os.environ.get("TOOLATHLON_PRIVATE_TOOLS") == "1" and os.geteuid() == 65532):
+    all_token_key_session.update(json.loads(Path(__file__).with_name("hub-account-values.json").read_text()))
+    for field in ("google_oauth2_credentials_path", "google_oauth2_token_path"):
+        if Path("configs/.hub-oauth/google_credentials.json").exists():
+            all_token_key_session[field] = "configs/.hub-oauth/google_credentials.json"
 
 ''')
     # Versioned task templates describe resource bindings, not Hub account

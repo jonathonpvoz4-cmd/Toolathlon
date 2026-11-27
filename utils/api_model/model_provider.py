@@ -34,6 +34,7 @@ from typing_extensions import Literal, Annotated, TypeAlias
 from openai._utils import PropertyInfo
 
 from utils.api_model.usage_stats import add_cached_token_details
+from utils.api_model.request_limits import MODEL_API_MAX_ATTEMPTS, TASK_MODEL_BUDGET_EXHAUSTED
 from scripts.model_api_guard import raise_if_fatal
 from utils.api_model.interrupted_stream import ModelOutputInterrupted, StreamJournal, agent_budget_state
 
@@ -846,7 +847,7 @@ class ContextTooLongError(Exception):
 class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
     def __init__(self, model: str, 
                  openai_client: AsyncOpenAI, 
-                 retry_times: int = 10, # FIXME: hardcoded now, should be dynamic
+                 retry_times: int = MODEL_API_MAX_ATTEMPTS,
                  retry_delay: float = 10.0,
                  debug: bool = True,
                  short_model_name: str | None = None): # FIXME: hardcoded now, should be dynamic
@@ -1110,9 +1111,12 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
                 **(base_params.get('extra_headers') or {}),
                 'X-Run-ID': os.environ['TOOLATHLON_PLATFORM_RUN_ID'],
                 'X-Task-ID': os.environ['TOOLATHLON_PLATFORM_TASK_ID'],
-                'X-Real-Base-URL': os.environ['TOOLATHLON_REAL_BASE_URL'],
-                'X-Real-API-Key': os.environ['TOOLATHLON_REAL_API_KEY'],
             }
+            if not os.getenv('TOOLATHLON_MODEL_RELAY_URL'):
+                base_params['extra_headers'].update(
+                    {'X-Real-Base-URL': os.environ['TOOLATHLON_REAL_BASE_URL'],
+                     'X-Real-API-Key': os.environ['TOOLATHLON_REAL_API_KEY']}
+                )
         ret = await self._get_client().chat.completions.create(**base_params)
 
         # Diagnostic only: `handle_stream` is a classmethod with no handle on the
@@ -1287,6 +1291,8 @@ class OpenAIChatCompletionsModelWithRetry(OpenAIChatCompletionsModel):
 
                 return model_response
             except Exception as e:
+                if getattr(e, 'code', None) == TASK_MODEL_BUDGET_EXHAUSTED:
+                    raise
                 if isinstance(e, (ModelOutputInterrupted, TruncatedStreamError)):
                     budget = agent_budget_state.get()
                     if ((isinstance(e, ModelOutputInterrupted) and not e.missing_finish_reason)

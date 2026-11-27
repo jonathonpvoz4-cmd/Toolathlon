@@ -26,7 +26,7 @@ class MCPServerManager:
                  config_dir: str = "configs/mcp_servers",
                  debug: bool = False,
                  local_token_key_session: Dict = None,
-                 use_hub: bool = False):
+                 use_hub: bool = False, server_names=None):
         """
         Initialize MCP server manager
         
@@ -34,6 +34,8 @@ class MCPServerManager:
             agent_workspace: Agent workspace path
             config_dir: Configuration file directory path
         """
+        from utils.mcp.private_tools import isolated_agent
+        self.private_tools = isolated_agent()
         self.hub_settings = HubSettings.from_environment() if use_hub else None
         self.hub_bridge = TaskBridge(self.hub_settings) if self.hub_settings else None
         self.local_servers_paths = os.path.abspath("./local_servers")
@@ -50,9 +52,9 @@ class MCPServerManager:
         self._connection_events: Dict[str, asyncio.Event] = {}
         
         # Load servers from configuration files
-        self._load_servers_from_configs(config_dir)
+        self._load_servers_from_configs(config_dir, server_names)
 
-    def _load_servers_from_configs(self, config_dir: str):
+    def _load_servers_from_configs(self, config_dir: str, server_names=None):
         """Load servers from configuration file directory"""
         config_path = Path(config_dir)
         if not config_path.exists():
@@ -67,7 +69,7 @@ class MCPServerManager:
             try:
                 with open(config_file, 'r', encoding='utf-8') as f:
                     config = yaml.safe_load(f)
-                    if config:
+                    if config and (server_names is None or config.get('name', config_file.stem) in server_names):
                         self._initialize_server_from_config(config, config_file.stem)
             except Exception as e:
                 if self.hub_settings:
@@ -78,6 +80,13 @@ class MCPServerManager:
         """Initialize a single server from a configuration dictionary"""
         server_type = config.get('type', 'stdio').lower()
         server_name = config.get('name', default_name)
+        if self.private_tools:
+            from utils.mcp.hub_timeouts import transport_wait_seconds
+            from utils.mcp.private_tools import LOCAL_SERVERS, PrivateToolServer
+            if server_name not in LOCAL_SERVERS:
+                timeout = transport_wait_seconds(float(config.get('client_session_timeout_seconds') or 5)) + 15
+                self.servers[server_name] = PrivateToolServer(server_name, timeout)
+                return
         
         if self.hub_settings and server_name in self.hub_settings.shared:
             self.servers[server_name] = HubSharedServer(server_name, self.hub_settings, config)

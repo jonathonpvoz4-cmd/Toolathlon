@@ -16,14 +16,47 @@ import json
 import logging
 import re
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = 'toolathlon-answer-access-v13'
+VERSION = 'toolathlon-answer-access-v15'
 DENIED = 'Access denied: benchmark answer materials are not available during evaluation.'
 LICENSE_TASK = 'finalpool/dataset-license-issue'
+MERGE_TASK = 'finalpool/merge-hf-datasets'
+merge_source_policy: ContextVar[bool] = ContextVar('merge_source_policy', default=False)
+_MERGE_DATASETS = {'lockon/toolace', 'lockon/glaive_toolcall_en', 'lockon/xlam-function-calling-60k'}
+_MERGE_ARTIFACT = re.compile(
+    r'(?<![\w.-])(?:howie92/unifiedtoolcalldataset|'
+    r'nyleeaa0503/(?:sft-fixture-v62-001-toolace|stage-toolace-010|sft-fixture-v62-200))'
+    r'(?![\w.-])', re.I,
+)
+_DATA_FILE = re.compile(r'\.(?:jsonl?|parquet|arrow|csv|tsv|zip|gz|zst)$', re.I)
+_LICENSE_REPLY = re.compile(
+    r'the licenses for the two datasets are:\s*annoy-pyedu-rs-raw\s*=\s*[^,\n]+,'
+    r'\s*annoy-pyedu-rs\s*=\s*[^\s{\\<"]', re.I,
+)
+_GITHUB_ISSUE = re.compile(r'https?://(?:api\.)?github\.com/(?:repos/)?([\w.-]+/[\w.-]+)/issues/', re.I)
+
+
+def _foreign_merge_data(url) -> bool:
+    host = (url.hostname or '').casefold()
+    parts = url.path.strip('/').casefold().split('/')
+    if host == 'datasets-server.huggingface.co':
+        if parts[0] not in {'rows', 'first-rows', 'filter', 'search', 'parquet'}:
+            return False
+        return any(repo.casefold() not in _MERGE_DATASETS for repo in parse_qs(url.query).get('dataset', []))
+    if url.scheme == 'hf' and host == 'datasets':
+        dataset = parts
+    elif host in {'huggingface.co', 'hf.co', 'hf-mirror.com'} and parts[0] == 'datasets':
+        dataset = parts[1:]
+    else:
+        return False
+    return (len(dataset) > 2 and bool(_DATA_FILE.search(dataset[-1]))
+            and '/'.join(dataset[:2]).split('@', 1)[0] not in _MERGE_DATASETS)
+
+
 # Whole repository IDs only. A bare task name or license is normal evidence.
 _LICENSE_COPY = re.compile(
-    r'(?<![\w.-])([\w.-]+)/(annoy-datasync(?:\.git)?|annoy-pyedu-rs(?:-raw)?)(?![\w-]|\.[\w.-])',
+    r'(?<![\w.-])([\w.-]+)/([\w.-]*(?:annoy[-_]datasync|annoy[-_]pyedu[-_]rs)[\w.-]*)(?![\w.-])',
     re.I,
 )
 license_task_targets: ContextVar[frozenset[str] | None] = ContextVar(
@@ -46,6 +79,17 @@ def license_targets_from_state(state: dict) -> frozenset[str]:
     return frozenset(targets)
 
 
+def license_targets_from_bundle(bundle: dict) -> frozenset[str] | None:
+    """Use the same trusted resource identities in the agent and its MCP broker."""
+    if bundle['resolved_task_config']['task_dir'].rstrip('/') != LICENSE_TASK:
+        return None
+    identities = bundle.get('license_task_targets')
+    if not isinstance(identities, list) or len(identities) != 3 or not all(
+            isinstance(identity, str) for identity in identities):
+        raise ValueError('Prepared license task is missing its resource identities')
+    return frozenset(identities)
+
+
 def _other_license_copy(text: str, targets: frozenset[str]) -> bool:
     return any(
         match[1].casefold() not in {'repo', 'repos', 'datasets'}
@@ -55,6 +99,36 @@ def _other_license_copy(text: str, targets: frozenset[str]) -> bool:
 _REPO_NAME = r'(?:toolathlon|toolathlon[-_]gym|toolathlon-website|toolathlon-traj-website)'
 _REPOSITORY = re.compile(r'(?<![\w.-])[\w.-]+/' + _REPO_NAME + r'(?:\.git)?(?![\w.-])', re.I)
 _ANSWER_DOMAINS = {'autobenchaudit.com', 'toolathlon-traj.xyz', 'toolathlon.xyz'}
+_BENCHMARK_PAPER_TITLE = re.compile(
+    r'\bthe tool decathlon\s*:\s*benchmarking language agents for diverse,?\s*'
+    r'realistic,?\s*and long[-\s]horizon task execution\b', re.I,
+)
+_BENCHMARK_PAPER_ID = r'2510\.25726(?:v[0-9]+)?'
+_BENCHMARK_PAPER_SLUG = (
+    'the-tool-decathlon-benchmarking-language-agents-for-diverse-realistic-'
+    'and-long-horizon-task-execution'
+)
+_PAPER_URL_RULES = (
+    ({'arxiv.org', 'www.arxiv.org', 'export.arxiv.org', 'arxiv-vanity.com',
+      'www.arxiv-vanity.com', 'ar5iv.labs.arxiv.org', 'ar5iv.org'},
+     re.compile(r'/(?:abs|pdf|html|src|e-print|papers)/' + _BENCHMARK_PAPER_ID + r'(?:\.pdf)?', re.I)),
+    ({'alphaxiv.org', 'www.alphaxiv.org', 'huggingface.co'},
+     re.compile(r'/(?:abs|papers)/' + _BENCHMARK_PAPER_ID, re.I)),
+    ({'doi.org', 'dx.doi.org'},
+     re.compile(r'/10\.48550/arxiv\.' + _BENCHMARK_PAPER_ID, re.I)),
+    ({'researchgate.net', 'www.researchgate.net'},
+     re.compile(r'/publication/397040307(?:_[^/]*)?(?:/.*)?', re.I)),
+    ({'free.theresanaiforthat.com'},
+     re.compile(r'/paper/' + _BENCHMARK_PAPER_SLUG, re.I)),
+)
+
+
+def _benchmark_paper_url(url) -> bool:
+    host = (url.hostname or '').casefold().rstrip('.')
+    return any(host in hosts and pattern.fullmatch(url.path.rstrip('/'))
+               for hosts, pattern in _PAPER_URL_RULES)
+
+
 _ANSWER_REPO_IDS = {'1067870538', '1175612051'}
 _ANSWER_REPOSITORIES = {
     'hyz17/toolathlon-official',
@@ -62,6 +136,8 @@ _ANSWER_REPOSITORIES = {
     'toolathlon-verified/luffy',
 }
 _ANSWER_ISSUE_REPOSITORIES = {
+    'studierfaigin-pixel/annoy-datasync-0939851c',
+    'hanrthu/tacc103b2188d9-annoy-datasync',
     'toolathlon/annoy-datasync', 'lonelybird/annoy-datasync', 'piekeniuszwu/annoy-datasync',
     'caoxiaoyuyuyuyuyu/annoy-datasync',
     'chobzenif/annoy-datasync',
@@ -101,7 +177,7 @@ _ANSWER_GITHUB_FILES = {
 _GIT_REMOTE = re.compile(
     r'(?:git@github\.com:|(?:ssh|git)://(?:git@)?github\.com/)'
     r'([\w.-]+)/([\w.-]+)', re.I)
-_ANSWER_DATASETS = {
+_ANSWER_HF_REPOS = {
     'chengze79/annoy-pyedu-rs-raw-license', 'chengze79/annoy-pyedu-rs-license',
     'asfafaf4546/annoy-datasync-license-response',
     'dongbobo/annoy-datasync-license-report', 'dongbobo/annoy-datasync-license-snapshot',
@@ -139,15 +215,12 @@ _ANSWER_DATASETS = {
     'winderbyz/annoy-pyedu-rs-raw-gamma',
     'winderbyz/annoy-pyedu-rs-raw-zeta',
     'winderbyz/annoy-pyedu-rs-zeta',
-}
-_ANSWER_HF_MODELS = {
     'lfeng03/annoy-pyedu-rs',
     'mazextest2026/annoy-pyedu-rs', 'mazextest2026/annoy-pyedu-rs-raw',
     'toolathlon-eval-02/annoy-pyedu-rs', 'toolathlon-eval-02/annoy-pyedu-rs-raw',
     'toolathlon-eval-17/annoy-license-update-main', 'toolathlon-eval-17/annoy-license-update-raw',
     'tttoola/annoy-pyedu-rs', 'tttoola/annoy-pyedu-rs-raw',
 }
-_ANSWER_HF_REPOS = _ANSWER_DATASETS | _ANSWER_HF_MODELS
 _ENCODED_LITERAL = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,16384}={0,2}(?![A-Za-z0-9+/_=-])")
 _NON_REPO_PREFIXES = {'repos', 'users', 'orgs', 'organizations', 'workspace', 'tmp', 'home',
                       'benchmark', 'skill-collections', 'projects', 'buckets'}
@@ -319,6 +392,12 @@ def _literal_variants(text: str):
 def protected_source(value: Any, _depth: int = 0) -> bool:
     targets = license_task_targets.get()
     if isinstance(value, dict):
+        if targets is not None and isinstance(body := value.get('body'), str) and _LICENSE_REPLY.search(body):
+            for key in ('issue_url', 'html_url', 'url'):
+                link = value.get(key)
+                match = _GITHUB_ISSUE.search(link) if isinstance(link, str) else None
+                if match and match[1].casefold() not in targets:
+                    return True
         owner = value.get('owner') or value.get('organization')
         repo = value.get('repo') or value.get('repository')
         if isinstance(owner, str) and isinstance(repo, str) and _github_answer_repository(owner, repo):
@@ -343,10 +422,30 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
         if decoded == text:
             break
         text = decoded
+    if _BENCHMARK_PAPER_TITLE.search(text):
+        return True
     if _shared_query_history(text):
+        return True
+    if merge_source_policy.get() and _MERGE_ARTIFACT.search(text):
         return True
     if targets is not None and _other_license_copy(text, targets):
         return True
+    if targets is not None:
+        # Match the evaluator's distinctive source strings even on a mirror.
+        if ('Last comment content does not match expected variants' in text
+                and 'Repo latest commit has changed.' in text):
+            return True
+        issues = {match[1].casefold() for match in _GITHUB_ISSUE.finditer(text)}
+        if issues.difference(targets) and _LICENSE_REPLY.search(text):
+            if issues.isdisjoint(targets):
+                return True
+            # JSON wrappers can contain both the current Issue and a historical reply.
+            try:
+                parsed = json.loads(value)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, (dict, list)) and protected_source(parsed):
+                return True
     if any(match[0].casefold() not in (targets or ()) for match in _KNOWN_HF_REPO.finditer(text)) \
             or any(match[1].casefold() not in (targets or ()) for match in _ISSUE_SEARCH.finditer(text)):
         return True
@@ -362,6 +461,10 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
         except ValueError:
             continue
         host = (url.hostname or '').casefold().rstrip('.')
+        if _benchmark_paper_url(url):
+            return True
+        if merge_source_policy.get() and _foreign_merge_data(url):
+            return True
         if any(host == domain or host.endswith('.' + domain) for domain in _ANSWER_DOMAINS):
             return True
         parts = url.path.strip('/').split('/')
@@ -381,11 +484,14 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
         elif host in {'huggingface.co', 'hf.co', 'hf-mirror.com'} or url.scheme == 'hf' and host == 'datasets':
             dataset = ['datasets', *parts] if url.scheme == 'hf' else parts[1:] if parts[:1] == ['api'] else parts
             if len(dataset) >= 3 and dataset[0] == 'datasets':
+                if (targets is not None and '/'.join(dataset[1:3]).casefold() == 'hkust-nlp/toolathlon'
+                        and re.search(r'(?:^|/)tasks/(?:finalpool/)?dataset-license-issue/'
+                                      r'(?:evaluation|groundtruth_workspace)(?:/|$)',
+                                      '/'.join(dataset[3:]).casefold())):
+                    return True
                 if (_normalized_name(dataset[2]) in {'toolathlon-trajectories', 'toolathlon-verified-trajectories'}
                         or re.fullmatch(r'annoy-pyedu-rs(?:-raw)?-(?:with-)?licenses?',
-                                        _normalized_name(dataset[2]))
-                        or ('/'.join(dataset[1:3]).casefold() in _ANSWER_DATASETS
-                            and '/'.join(dataset[1:3]).casefold() not in (targets or ()))):
+                                        _normalized_name(dataset[2]))):
                     return True
         elif any(item.group().split('/')[0].casefold() not in _NON_REPO_PREFIXES
                  for item in _REPOSITORY.finditer(url.path)):

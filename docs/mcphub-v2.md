@@ -215,7 +215,11 @@ Hugging Face SDK 在 Hub 模式下的 GET / HEAD 读取使用至少 120 秒上�
 
 模型工具请求禁止读取共享数据库作业历史：BigQuery `INFORMATION_SCHEMA.JOBS*`、Snowflake 系统 `QUERY_HISTORY*`，以及明确使用 BigQuery SDK/发现接口枚举作业的本地代码。正常业务 SQL、`TABLES`/`COLUMNS` 元数据查询不受此规则限制。初始化和评分不经过模型工具过滤。此规则不清空云端历史，也不保证阻止任意动态代码绕过检查直接请求云 API。
 
-公开成品名单还覆盖已确认的 `Annoy-DataSync` 历史答案讨论、指定 HuggingFace 合并成品及配套副本，以及 `zjunlp/Skills` 的 `skills/skill-collections/toolathlon/` 目录。名单和适用范围集中在 `utils/answer_material_policy.py`，不封整个账号或所有同名数据集；本题自己的 Issue、原始数据源和正常业务 SDK 调用仍可使用。过滤包含禁用来源的历史、评论或搜索结果时，保留其他正常记录，不无条件豁免历史工具。
+公开成品名单覆盖已确认的历史答案讨论、Hugging Face 成品及模型仓库副本，以及 `zjunlp/Skills` 的 `skills/skill-collections/toolathlon/` 目录。Toolathlon 官方论文按标识和精确 URL 路径拦截，包括 arXiv、DOI、ResearchGate publication `397040307` 及已确认的镜像页面；不封整站或其他论文。名单和适用范围集中在 `utils/answer_material_policy.py`。过滤包含禁用来源的历史、评论或搜索结果时，保留其他正常记录。
+
+许可证题以可信预处理生成的三个资源身份为准，放行本次 GitHub Issue 和两个 HF 数据集，拒绝其他参与者的同题副本及改名后仍包含标准回复的历史评论。合并数据集题保留搜索、文件清单和 README 查询，仅允许读取本题三个原始数据集的数据文件；这些限制不扩展到其他题目。
+
+Hub 模式下，账号凭据和 OAuth 文件由可信 MCP 进程持有；模型仅能通过本题允许的工具名调用该进程，同样执行答案来源和共享查询历史检查。任务容器的模型请求经 runner 的可信转发入口，凭证绑定任务及模型，输出上限与正常步骤、API 重试预算一致。任务外的私网服务、宿主机共享盘及真实模型/Hub 凭据不向模型开放。预处理和评分继续使用可信阶段的原有能力。
 
 该来源策略不是任意代码的网络沙箱，不能保证拦截未知镜像站、短链接或动态构造的远端答案来源。上述权限隔离适用于默认的 `run_single_containerized.sh` 分阶段流程，不将直接运行 `main.py` 或 legacy 模式声明为同等隔离。修改后需重建并使用新的 Toolathlon 评测镜像；已运行的任务容器不自动更新。
 
