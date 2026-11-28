@@ -224,7 +224,7 @@ _ANSWER_HF_REPOS = {
 _ENCODED_LITERAL = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,16384}={0,2}(?![A-Za-z0-9+/_=-])")
 _NON_REPO_PREFIXES = {'repos', 'users', 'orgs', 'organizations', 'workspace', 'tmp', 'home',
                       'benchmark', 'skill-collections', 'projects', 'buckets'}
-_URL = re.compile(r'(?:https?|hf)://[^\s"\x27<>\\]+', re.I)
+_URL = re.compile(r'(?:https?|git|ssh|hf)://[^\s"\x27<>\\]+', re.I)
 _KNOWN_HF_REPO = re.compile(r'(?<![\w.-])(?:' + '|'.join(
     re.escape(value) for value in sorted(_ANSWER_HF_REPOS)) + r')(?![\w.-])', re.I)
 _ISSUE_SEARCH = re.compile(r'\brepo:(' + '|'.join(
@@ -238,6 +238,7 @@ def _github_answer_repository(owner: str, repo: str) -> bool:
         return False
     identity = owner.casefold() + '/' + repo.casefold().removesuffix('.git')
     return bool(re.fullmatch(_REPO_NAME, repo.casefold().removesuffix('.git'))
+                or repo.casefold().removesuffix('.git') == 'benchtaskscollv3-finalpool'
                 or identity in _ANSWER_REPOSITORIES)
 
 

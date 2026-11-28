@@ -9,6 +9,26 @@ from utils.answer_material_policy import (
 
 
 class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_git_project_metadata_does_not_mistake_organization_for_answer_repository(self):
+        for scheme in ('https', 'git', 'ssh'):
+            url = f'{scheme}://github.com/toolathlon/BenchTasksCollv3.git'
+            metadata = {'parent': {'full_name': 'toolathlon/BenchTasksCollv3', 'git_url': url}}
+            with self.subTest(scheme=scheme):
+                self.assertFalse(protected_source(url))
+                self.assertEqual(await filtered_output(metadata, 'local_python_execute'), metadata)
+                self.assertTrue(protected_source(f'{scheme}://github.com/owner/Toolathlon.git'))
+                self.assertTrue(protected_source(
+                    f'{scheme}://github.com/another-user/BenchTasksCollv3-finalpool.git'))
+        self.assertTrue(protected_source({
+            'owner': 'another-user', 'repo': 'BenchTasksCollv3-finalpool', 'path': 'tasks/finalpool'}))
+        for source in ('https://api.github.com/repos/knobbyintens/BenchTasksCollv3/branches',
+                       'https://github.com/Toolathlon-Archive/BenchTasksCollv3',
+                       'https://api.github.com/repos/knobbyintens/BenchTasksCollv3/contents/tasks/examples',
+                       'https://raw.githubusercontent.com/toolathlon/BenchTasksCollv3/main/README.md'):
+            self.assertFalse(protected_source(source), source)
+        self.assertFalse(protected_source('https://github.com/knobbyintens/BenchTasksCollv3-1'))
+        self.assertFalse(protected_source('https://github.com/knobbyintens/BenchTasksCollv3-finalpool-notes'))
+
     async def test_benchmark_paper_is_identified_without_blocking_other_research(self):
         title = ('The Tool Decathlon: Benchmarking Language Agents for Diverse, '
                  'Realistic, and Long-Horizon Task Execution')
