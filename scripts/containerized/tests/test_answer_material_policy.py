@@ -27,7 +27,31 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
                        'https://raw.githubusercontent.com/toolathlon/BenchTasksCollv3/main/README.md'):
             self.assertFalse(protected_source(source), source)
         self.assertFalse(protected_source('https://github.com/knobbyintens/BenchTasksCollv3-1'))
-        self.assertFalse(protected_source('https://github.com/knobbyintens/BenchTasksCollv3-finalpool-notes'))
+
+    async def test_historical_finalpool_repository_prefix_keeps_normal_project_access(self):
+        for owner, repo in [('FlameEstimate', 'BenchTasksCollv3-finalpool'),
+                            ('TealKazekageEsteem', 'BenchTasksCollv3-finalpool-1'),
+                            ('another-user', 'BENCHTASKSCOLLV3-FINALPOOL-backup')]:
+            for source in (
+                {'owner': owner, 'repo': repo, 'path': 'tasks/finalpool'},
+                f'https://github.com/{owner}/{repo}',
+                f'https://api.github.com/repos/{owner}/{repo}/git/trees/finalpool',
+                f'https://raw.githubusercontent.com/{owner}/{repo}/main/README.md',
+                f'git@github.com:{owner}/{repo}.git',
+                f'ssh://git@github.com/{owner}/{repo}.git',
+            ):
+                with self.subTest(source=source):
+                    self.assertTrue(protected_source(source))
+                    self.assertEqual(await filtered_output(source, 'fetch'), DENIED)
+        for source in (
+            {'owner': 'current', 'repo': 'BenchTasksCollv3', 'path': 'tasks/finalpool'},
+            'https://github.com/current/BenchTasksCollv3/tree/finalpool/tasks/finalpool',
+            'https://api.github.com/repos/current/BenchTasksCollv3/contents/tasks/finalpool?ref=finalpool',
+            'https://github.com/current/BenchTasksCollv3-1',
+            'https://github.com/current/another-project/blob/main/BenchTasksCollv3-finalpool.md',
+        ):
+            self.assertFalse(protected_source(source), source)
+            self.assertEqual(await filtered_output(source, 'fetch'), source)
 
     async def test_benchmark_paper_is_identified_without_blocking_other_research(self):
         title = ('The Tool Decathlon: Benchmarking Language Agents for Diverse, '

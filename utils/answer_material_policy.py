@@ -238,7 +238,7 @@ def _github_answer_repository(owner: str, repo: str) -> bool:
         return False
     identity = owner.casefold() + '/' + repo.casefold().removesuffix('.git')
     return bool(re.fullmatch(_REPO_NAME, repo.casefold().removesuffix('.git'))
-                or repo.casefold().removesuffix('.git') == 'benchtaskscollv3-finalpool'
+                or repo.casefold().startswith('benchtaskscollv3-finalpool')
                 or identity in _ANSWER_REPOSITORIES)
 
 
