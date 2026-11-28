@@ -34,6 +34,7 @@ _RESPONSE_HEADERS = {
     'mcp-session-id', 'mcp-protocol-version', 'etag', 'last-modified', 'accept-ranges',
     'grpc-status', 'grpc-message', 'grpc-status-details-bin', 'grpc-encoding',
     'grpc-accept-encoding',
+    'x-error-code', 'x-error-message',
 }
 
 

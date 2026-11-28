@@ -12,6 +12,45 @@ from scripts.platform.hub_relay import HubSettings, hub_capability, install_hub_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('status', 'error_headers', 'exception'), [
+    (404, {'X-Error-Code': 'RepoNotFound'}, 'RepositoryNotFoundError'),
+    (403, {'X-Error-Code': 'GatedRepo'}, 'GatedRepoError'),
+    (403, {'X-Error-Message': 'Access to this resource is disabled.'}, 'DisabledRepoError'),
+    (401, {'X-Error-Message': 'Invalid credentials in Authorization header'}, 'HfHubHTTPError'),
+    (404, {}, 'HfHubHTTPError'),
+])
+async def test_huggingface_delete_retains_sdk_error_classification(status, error_headers, exception):
+    huggingface = pytest.importorskip('huggingface_hub')
+    from huggingface_hub import errors
+
+    async def handler(request):
+        assert request.method == 'DELETE'
+        assert request.path == '/api/workspace-runs/runner/http/huggingface/api/api/repos/delete'
+        assert request.headers['Authorization'] == 'Bearer hub-secret'
+        assert (await request.json())['name'] == 'model'
+        return web.json_response({'error': 'fixture upstream error'}, status=status, headers=error_headers)
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            api = huggingface.HfApi(
+                endpoint=str(client.make_url('/hub/api/workspace-runs/runner/http/huggingface/api')),
+                token=hub_capability('runner-secret', 'prepare', 'finalpool/huggingface-upload'))
+            with pytest.raises(getattr(errors, exception)) as caught:
+                await asyncio.to_thread(api.delete_repo, 'fixture/model')
+            assert type(caught.value) is getattr(errors, exception)
+            assert caught.value.response.status_code == status
+            assert caught.value.response.json() == {'error': 'fixture upstream error'}
+
+
+@pytest.mark.asyncio
 async def test_notion_http_client_credentials_reach_both_trusted_stages(monkeypatch, tmp_path):
     from utils.mcp.workspace_http import notion_requests
 
