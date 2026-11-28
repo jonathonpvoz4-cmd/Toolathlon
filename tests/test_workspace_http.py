@@ -20,7 +20,8 @@ from utils.mcp.workspace_credentials import CredentialError
 def hub(monkeypatch):
     for key, value in {'MCP_TOOL_TRANSPORT': 'hub', 'MCPHUB_URL': 'http://192.168.0.22:3003',
         'MCPHUB_TOKEN': 'hub-group-key', 'MCPHUB_TARGET': 'account-a', 'MCPHUB_CATALOG': 'toolathlon',
-        'MCPHUB_RUN_ID': 'run-a', 'MCPHUB_RUN_TOKEN': 'run-capability-a'}.items():
+        'MCPHUB_RUN_ID': 'run-a', 'MCPHUB_RUN_TOKEN': 'run-capability-a',
+        'MCPHUB_GITHUB_LEASE': 'a'*32}.items():
         monkeypatch.setenv(key, value)
 
 
@@ -44,6 +45,7 @@ def test_github_rewrites_requests_without_sending_upstream_key(hub, monkeypatch)
     assert 'upstream-secret' not in repr(calls)
     assert calls[0][2]['headers']['Authorization'] == 'Bearer hub-group-key'
     assert calls[0][2]['headers']['X-MCPHub-Run-Token'] == 'run-capability-a'
+    assert calls[0][2]['headers']['X-MCPHub-Github-Lease'] == 'a'*32
     assert calls[0][2]['timeout'] == (15, 1115)
     assert calls[0][2]['headers']['X-MCPHub-Upstream-Timeout-Ms'] == '500000'
     assert calls[0][2]['allow_redirects'] is False
@@ -186,6 +188,7 @@ async def test_git_uses_hub_and_keeps_keys_out_of_argv(hub, monkeypatch):
     assert 'hub-group-key' not in repr(argv) and 'run-capability-a' not in repr(argv)
     assert kwargs['env']['GIT_CONFIG_VALUE_0'] == 'Authorization: Bearer hub-group-key'
     assert kwargs['env']['GIT_CONFIG_VALUE_1'] == 'X-MCPHub-Run-Token: run-capability-a'
+    assert 'X-MCPHub-Github-Lease: ' + 'a'*32 in kwargs['env'].values()
 
 
 @pytest.mark.asyncio
@@ -231,7 +234,8 @@ async def test_real_git_clone_and_push_over_authenticated_http(hub, monkeypatch,
         def do_POST(self): self.dispatch()
         def dispatch(self):
             if (self.headers.get('Authorization') != 'Bearer hub-group-key' or
-                    self.headers.get('X-MCPHub-Run-Token') != 'run-capability-a'):
+                    self.headers.get('X-MCPHub-Run-Token') != 'run-capability-a' or
+                    self.headers.get('X-MCPHub-Github-Lease') != 'a'*32):
                 self.send_error(403)
                 return
             prefix = '/api/workspace-runs/run-a/http/github/git'

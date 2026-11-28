@@ -18,6 +18,7 @@ async def gateway(monkeypatch):
     monkeypatch.setenv('MCPHUB_RUN_ID','run-a')
     monkeypatch.setenv('MCPHUB_RUN_TOKEN','run-capability')
     monkeypatch.setenv('MCPHUB_TASK_ID','finalpool/example')
+    monkeypatch.setenv('MCPHUB_GITHUB_LEASE', 'a'*32)
     calls=[]
     async def handle(request):
         binding=request.match_info['binding'];path=request.match_info['path']
@@ -49,6 +50,7 @@ async def test_proxy_is_authenticated_and_preserves_routes_and_payload(gateway):
             assert calls[-1]['headers']['Authorization']=='Bearer hub-group-key'
             assert calls[-1]['headers']['X-MCPHub-Run-Token']=='run-capability'
             assert calls[-1]['headers']['X-MCPHub-Stage']=='tool'
+            assert calls[-1]['headers']['X-MCPHub-Github-Lease']=='a'*32
         count=len(calls)
         assert (await client.get('http://untrusted.invalid/api/v3/user',headers={'Authorization':'Bearer '+proxy.token})).status_code==403
         assert len(calls)==count
@@ -76,3 +78,4 @@ async def test_original_go_binary_keeps_schema_and_uses_hub_without_real_credent
         assert not result.isError
         assert any(call['binding']=='raw' for call in calls)
     assert all(call['headers']['Authorization']=='Bearer hub-group-key' for call in calls)
+    assert all(call['headers']['X-MCPHub-Github-Lease']=='a'*32 for call in calls)

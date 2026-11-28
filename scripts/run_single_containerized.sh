@@ -180,6 +180,7 @@ SETUP_CONTAINER_NAME=""
 TASK_TREE_VOLUME=""
 PREPROCESS_CONTAINER=""
 SETUP_ENV_FILE=""
+GITHUB_POOL_RECEIPT=""
 
 # Cleanup function
 cleanup() {
@@ -220,6 +221,26 @@ cleanup() {
         $CONTAINER_RUNTIME volume rm "$TASK_TREE_VOLUME" >/dev/null 2>&1 || true
     fi
     if [ -n "$SETUP_ENV_FILE" ]; then rm -f -- "$SETUP_ENV_FILE"; fi
+    if [ -n "$GITHUB_POOL_RECEIPT" ] && [ -f "$GITHUB_POOL_RECEIPT" ]; then
+        local pool_cleanup_safe=1
+        for pool_container in "$CONTAINER_NAME" "$SETUP_CONTAINER_NAME"; do
+            [ -z "$pool_container" ] && continue
+            local pool_remaining
+            if ! pool_remaining=$($CONTAINER_RUNTIME container ls -aq --filter "name=^/${pool_container}$" 2>/dev/null); then
+                pool_cleanup_safe=0
+            elif [ -n "$pool_remaining" ]; then
+                pool_cleanup_safe=0
+            fi
+        done
+        if [ "$pool_cleanup_safe" = "1" ]; then
+            MCPHUB_URL="$GITHUB_POOL_HUB_URL" MCPHUB_TOKEN="$GITHUB_POOL_HUB_TOKEN" \
+                MCPHUB_RUN_TOKEN="$GITHUB_POOL_RUN_TOKEN" \
+                .venv/bin/python -m scripts.mcphub.github_pool release --receipt "$GITHUB_POOL_RECEIPT" || cleanup_exit_code=1
+        else
+            echo "GitHub task account retained: container cleanup unconfirmed" >&2
+            cleanup_exit_code=1
+        fi
+    fi
     echo "Cleanup completed"
     exit "$cleanup_exit_code"
 }
@@ -232,6 +253,18 @@ TASK_SOURCE="$PROJECT_ROOT/tasks/$task_dir_arg"
 if [ ! -d "$TASK_SOURCE" ]; then
     echo "Error: Task directory does not exist: $TASK_SOURCE"
     exit 1
+fi
+
+if [ "${MCP_TOOL_TRANSPORT:-direct}" = "hub" ]; then
+    GITHUB_POOL_HUB_URL="$MCPHUB_URL"
+    GITHUB_POOL_HUB_TOKEN="$MCPHUB_TOKEN"
+    GITHUB_POOL_RUN_TOKEN="$MCPHUB_RUN_TOKEN"
+    GITHUB_POOL_RECEIPT=$(mktemp /tmp/toolathlon-github-lease.XXXXXX)
+    rm -- "$GITHUB_POOL_RECEIPT"
+    .venv/bin/python -m scripts.mcphub.github_pool acquire --task-dir "$TASK_SOURCE" --receipt "$GITHUB_POOL_RECEIPT"
+    if [ -f "$GITHUB_POOL_RECEIPT" ]; then
+        export MCPHUB_GITHUB_LEASE=$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1]))["holder"])' "$GITHUB_POOL_RECEIPT")
+    fi
 fi
 
 # Read the actual task contract; malformed input must not silently skip setup.
@@ -332,7 +365,7 @@ for envarg in "${EXTRA_ENV_ARGS[@]}"; do
 done
 
 # Pass only variable names so printed commands do not expose Hub credentials.
-for hub_env in MCP_TOOL_TRANSPORT MCPHUB_URL MCPHUB_TOKEN MCPHUB_CATALOG MCPHUB_SERVERS MCPHUB_TARGET MCPHUB_NAME_SEPARATOR MCPHUB_CALLBACK_HOST MCPHUB_RUN_ID MCPHUB_RUN_TOKEN MCPHUB_TASK_ID TOOLATHLON_HUB_SNAPSHOT TOOLATHLON_SKIP_GLOBAL_PRUNE SERPER_API_URL SERPER_API_KEY; do
+for hub_env in MCP_TOOL_TRANSPORT MCPHUB_URL MCPHUB_TOKEN MCPHUB_CATALOG MCPHUB_SERVERS MCPHUB_TARGET MCPHUB_NAME_SEPARATOR MCPHUB_CALLBACK_HOST MCPHUB_RUN_ID MCPHUB_RUN_TOKEN MCPHUB_TASK_ID MCPHUB_GITHUB_LEASE TOOLATHLON_HUB_SNAPSHOT TOOLATHLON_SKIP_GLOBAL_PRUNE SERPER_API_URL SERPER_API_KEY; do
     if [[ -v "$hub_env" ]]; then
         START_CONTAINER_ARGS+=("--env" "$hub_env")
     fi

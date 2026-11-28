@@ -51,6 +51,8 @@ def run(command, task_dir, container, runtime):
     headers = {'Authorization': 'Bearer ' + client.key, 'X-MCPHub-Run-Token': client.token,
                'X-MCPHub-Task-Id': os.environ['MCPHUB_TASK_ID'], 'X-MCPHub-Stage': 'prepare',
                'X-MCPHub-Preparation-Id': uuid.uuid4().hex}
+    if os.getenv('MCPHUB_GITHUB_LEASE'):
+        headers['X-MCPHub-Github-Lease'] = os.environ['MCPHUB_GITHUB_LEASE']
     deadline = time.monotonic() + 600
     process = None
     stopped = False

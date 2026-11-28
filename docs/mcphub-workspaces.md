@@ -191,3 +191,31 @@ Hub 模式下，`scripts/mcphub/preprocess_dependencies.json` 单独声明预处
 
 需要先更新支持 `preparations/github` 接口的 MCPHub，再重建 Toolathlon runner 镜像。
 旧 Hub 不支持此接口时会明确初始化失败，不会退回无互斥执行。已启动的旧 runner 不会自动获得此功能。
+
+## 可选：共享 GitHub 账号池
+
+Hub 管理员接口 `GET/PUT /api/github-pools/toolathlon` 管理池配置。
+PUT 接收 `{"tokens":["<账号一的 PAT>","<账号二的 PAT>"]}`，使用管理员 Dashboard 登录凭证；
+调用分组 Key 不能管理池。保存时请求 GitHub `/user` 验证账号，拒绝同一用户的多个 PAT。
+GET 只返回用户 ID、登录名和配置版本，Token 保存在 Hub 的加密凭据 DAO 中。
+`{"tokens":[]}` 关闭后续运行的池模式。此版本配置入口为管理员 API。
+
+池跨 account-a/b/c 共用，只替换 GitHub 身份；其他服务仍使用原工作区账号。
+池成员必须是具有相同任务权限的专用 GitHub 用户，不能同时供其他程序修改仓库。
+配置变化只影响之后申请的新运行；已有运行保留加密快照，不能提前撤销其 PAT。
+启用/关闭池模式前需结束该空间的旧模式运行。
+
+每个题次（任务 × 轮次）在启动容器前领取账号，按 GitHub 实际用户 ID 独占。
+轮询选择空闲且未冷却的账号，无可用账号时等待，支持取消；未领取成功不执行模型。
+账号分配默认最多等待 3600 秒，可在 runner 环境设置 `TOOLATHLON_GITHUB_POOL_WAIT_SECONDS`
+（正数秒），或直接调用 `github_pool acquire` 时传 `--wait-seconds` 覆盖。
+超时明确报账号分配超时，走容器清理与租约释放流程，不会强制抢占正在使用的账号。
+等待仍受原有外层题次总时限约束，Hub 连接故障会明确失败，不静默降级到原账号。
+预处理、Git clone/push、GitHub MCP、评分使用同一租约，不在请求层自动换号。
+预处理内部重试仍用同一身份；本次尝试失败后，停止并移除容器才释放。
+集中补跑/续跑从完整预处理重新开始，按轮询顺序重新领取。
+
+日志记录 `[github-pool] assigned <login> (id=<id>)`，不记录密钥。
+清理不能确认容器已删除时保持占用，由运行级清理或管理员恢复处理。
+租约持久化，不因普通超时自动转交；旧一代请求不能访问新一代租约。
+题目、评分脚本、工具 schema 和模型重试规则未改动；未配置池和直连模式维持原行为。

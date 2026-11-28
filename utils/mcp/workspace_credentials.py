@@ -73,7 +73,7 @@ class WorkspaceClient:
     def start(self):
         if self.id or self.token:
             raise CredentialError("A new run cannot inherit another run's capability")
-        payload = {"catalog": self.catalog}
+        payload = {"catalog": self.catalog, "githubTaskLeases": True}
         if self.workspace:
             payload['workspace'] = self.workspace
         data = self.request("POST", "/api/workspace-runs", payload)
@@ -161,6 +161,9 @@ def materialize(root: Path, credentials: dict):
             write_private(shared, path.read_text())
             path.unlink()
             path.symlink_to(Path('.hub-oauth')/path.name)
+    if credentials.get('githubPool'):
+        values = {**values, 'github_token': 'hub-task-credential'}
+    write_private(root/'configs/hub-github-pool.json', json.dumps({'enabled': bool(credentials.get('githubPool'))}))
     write_private(root/'configs/hub-account-values.json', json.dumps(values))
     write_private(root/'configs/hub-http-routes.json', json.dumps(credentials.get('http', [])))
     write_private(root/'configs/token_key_session.py', '''# Generated inside one private run snapshot; never copied into the source repository.

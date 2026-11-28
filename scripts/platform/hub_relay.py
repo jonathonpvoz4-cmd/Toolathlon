@@ -28,7 +28,7 @@ _REQUEST_HEADERS = {
     'git-protocol', 'notion-version', 'x-mcphub-upstream-timeout-ms',
     'x-mcphub-forward-authorization', 'x-mcphub-asset-url',
     'grpc-encoding', 'grpc-accept-encoding', 'grpc-timeout', 'x-goog-request-params',
-    'x-mcphub-preparation-id',
+    'x-mcphub-preparation-id', 'x-mcphub-github-lease',
 }
 _RESPONSE_HEADERS = {
     'content-type', 'content-disposition', 'content-range', 'location', 'retry-after',

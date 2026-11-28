@@ -56,6 +56,8 @@ class GithubRequests:
         if kwargs.get('cookies'):
             raise CredentialError('Cookies are not supported for GitHub Hub requests')
         # Upstream redirects must not carry Hub credentials to another origin.
+        if os.getenv('MCPHUB_GITHUB_LEASE'):
+            headers['X-MCPHub-Github-Lease'] = os.environ['MCPHUB_GITHUB_LEASE']
         headers.update(upstream_timeout_headers(kwargs.get('timeout')))
         kwargs['timeout'] = hub_requests_timeout(kwargs.get('timeout'))
         kwargs['allow_redirects'] = False
@@ -181,6 +183,7 @@ async def github_git(operation, full_name, local_dir):
         (f'http.{client.root}/.extraHeader', 'Authorization: Bearer ' + client.key),
         (f'http.{client.root}/.extraHeader', 'X-MCPHub-Run-Token: ' + client.token),
         (f'http.{client.root}/.extraHeader', 'X-MCPHub-Task-Id: ' + os.getenv('MCPHUB_TASK_ID','')) ,
+        (f'http.{client.root}/.extraHeader', 'X-MCPHub-Github-Lease: ' + os.getenv('MCPHUB_GITHUB_LEASE','')),
         (f'http.{client.root}/.extraHeader', 'X-MCPHub-Stage: ' + os.getenv('MCPHUB_STAGE','external')),
         ('http.followRedirects', 'false'),
     ]:
