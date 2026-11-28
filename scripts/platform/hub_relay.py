@@ -28,6 +28,7 @@ _REQUEST_HEADERS = {
     'git-protocol', 'notion-version', 'x-mcphub-upstream-timeout-ms',
     'x-mcphub-forward-authorization', 'x-mcphub-asset-url',
     'grpc-encoding', 'grpc-accept-encoding', 'grpc-timeout', 'x-goog-request-params',
+    'x-mcphub-preparation-id',
 }
 _RESPONSE_HEADERS = {
     'content-type', 'content-disposition', 'content-range', 'location', 'retry-after',
@@ -143,6 +144,8 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
                 headers['Content-Length'] = str(request.content_length)
         elif shared and method in {'POST', 'GET', 'DELETE'} and phase == 'tool':
             headers['X-MCPHub-Target'] = hub.workspace
+        elif path == f'/api/workspace-runs/{hub.run_id}/preparations/github' and phase == 'prepare' and method in {'POST', 'DELETE'}:
+            pass
         elif workspace_prefix and phase != 'agent' and method in {'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'}:
             _, service, binding = workspace_prefix.groups()
             # Both trusted stages use the source and evaluation Notion accounts.

@@ -176,3 +176,18 @@ sudo -E env "PATH=$PATH" bash global_preparation/deploy_containers.sh --check-on
 管理员可点击“检查并释放占用”，确认旧测评、容器和终端已停且授权已核对后恢复。
 该按钮不代替停止任务，也不会自动找回未回存 token。当前运行目录的
 `workspace-status.json` 只记录运行 ID、状态和时间，不含凭据或运行 capability。
+
+## GitHub 初始化互斥
+
+Hub 模式下，`scripts/mcphub/preprocess_dependencies.json` 单独声明预处理依赖，
+不从模型 MCP 列表推断；包含仅在预处理读取 GitHub 的 `git-milestone`。
+这些题目在每次预处理前申请账号初始化名额。
+同一真实 GitHub 账号同时只允许一个题次预处理；完成后释放，模型解题继续并发。
+等待名额最多 10 分钟，账号处于限流冷却时直接保留初始化失败，交给原有补跑/续跑流程。
+预处理在容器内写入本次独有的退出凭据，runner 确认后才正常释放。
+取消或 Docker 客户端异常退出且无退出凭据时，先停止容器并确认已停止再释放；
+确认失败则保留名额，由整次运行清理后释放。
+直连模式、其他题目、题目内容和评分规则不变。
+
+需要先更新支持 `preparations/github` 接口的 MCPHub，再重建 Toolathlon runner 镜像。
+旧 Hub 不支持此接口时会明确初始化失败，不会退回无互斥执行。已启动的旧 runner 不会自动获得此功能。

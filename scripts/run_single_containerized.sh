@@ -640,13 +640,19 @@ run_container_phase() {
         export MCPHUB_TOKEN
         routing=(--env MCPHUB_TOKEN)
     fi
+    local -a admission=()
+    if [ "$phase" = "prepare" ] && [ "${MCP_TOOL_TRANSPORT:-direct}" = "hub" ]; then
+        admission=(.venv/bin/python -m scripts.mcphub.github_preparation
+            --task-dir "tasks/$task_dir_arg" --container "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}"
+            --runtime "$CONTAINER_RUNTIME" --)
+    fi
     if [ "$runmode" = "quickstart" ]; then
-        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" -t "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
+        "${admission[@]}" $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" -t "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
     elif [ "$parent_captures_run_log" = "1" ]; then
         # run_parallel.py already owns run.log and captures this stdout stream.
-        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
+        "${admission[@]}" $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@"
     else
-        $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@" >> "$run_log_path" 2>&1
+        "${admission[@]}" $CONTAINER_RUNTIME exec "${EXEC_ENV_ARGS[@]}" "${routing[@]}" "${PREPROCESS_CONTAINER:-$CONTAINER_NAME}" "$@" >> "$run_log_path" 2>&1
     fi
 }
 
@@ -767,7 +773,7 @@ with open(sys.argv[1], "w") as stream: stream.write("\n".join(values)+"\n")
         --debug
       PREPROCESS_EXIT_CODE=$?
       set -e
-      if [ "$PREPROCESS_EXIT_CODE" -eq 0 ]; then break; fi
+      if [ "$PREPROCESS_EXIT_CODE" -eq 0 ] || [ "$PREPROCESS_EXIT_CODE" -eq 75 ]; then break; fi
       if [ "$PREPROCESS_ATTEMPT" -eq 1 ]; then
         echo "Preprocess failed; retrying this task's preprocessing once" >&2
       fi

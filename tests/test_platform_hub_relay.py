@@ -12,6 +12,38 @@ from scripts.platform.hub_relay import HubSettings, hub_capability, install_hub_
 
 
 @pytest.mark.asyncio
+async def test_preparation_slot_is_available_only_to_trusted_preprocessing():
+    observed = []
+    async def handler(request):
+        observed.append(request.headers.copy())
+        return web.json_response({'success': True})
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            for phase in ['prepare', 'evaluate', 'tool', 'agent']:
+                for method in ['POST', 'DELETE']:
+                    before = len(observed)
+                    async with client.request(method, '/hub/api/workspace-runs/runner/preparations/github',
+                            headers={'Authorization': 'Bearer ' + hub_capability('runner-secret', phase, 'finalpool/task'),
+                                     'X-MCPHub-Stage': 'prepare', 'X-MCPHub-Preparation-Id': 'a' * 32}) as response:
+                        assert response.status == (200 if phase == 'prepare' else 403)
+                        await response.read()
+                    if phase == 'prepare':
+                        assert observed[-1]['X-MCPHub-Preparation-Id'] == 'a' * 32
+                        assert observed[-1]['X-MCPHub-Task-Id'] == 'finalpool/task'
+                        assert observed[-1]['X-MCPHub-Stage'] == 'prepare'
+                    else:
+                        assert len(observed) == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('status', 'error_headers', 'exception'), [
     (404, {'X-Error-Code': 'RepoNotFound'}, 'RepositoryNotFoundError'),
     (403, {'X-Error-Code': 'GatedRepo'}, 'GatedRepoError'),
