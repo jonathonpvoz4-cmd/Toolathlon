@@ -118,6 +118,23 @@ def protect_test_materials(root: Path) -> None:
             directory.chmod(0o700)
 
 
+def protect_answer_policy() -> None:
+    """Load the policy before dropping privileges; deny child processes its code."""
+    from utils import answer_material_policy
+
+    source = Path(answer_material_policy.__file__)
+    paths = [source, *source.parent.glob('__pycache__/answer_material_policy.*.pyc')]
+    if answer_material_policy.__cached__:
+        cached = Path(answer_material_policy.__cached__)
+        if cached.exists() and cached not in paths:
+            paths.append(cached)
+    for path in paths:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
+            raise RuntimeError('Answer policy code must be a root-owned regular file')
+        path.chmod(0o600)
+
+
 def restrict_agent(bundle: dict) -> None:
     """Called after consuming the private bundle, before any tools are started.
 
@@ -126,6 +143,7 @@ def restrict_agent(bundle: dict) -> None:
     """
     if os.geteuid() != 0:
         raise RuntimeError('The phased agent requires a root-owned task container')
+    protect_answer_policy()
     config = bundle['resolved_task_config']
     protect_test_materials(Path('/workspace'))
     output = Path(config['task_root']).resolve(strict=True)

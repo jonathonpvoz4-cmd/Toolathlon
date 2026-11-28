@@ -1,10 +1,77 @@
 from pathlib import Path
 import tempfile
 import os
+import shutil
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
 from scripts.containerized.agent_permissions import prepare_excel_log, stage_home_resources, stage_runtime_files
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'requires actual root-to-agent permission transition')
+class AnswerPolicyPermissionTests(unittest.TestCase):
+    def test_loaded_policy_works_but_source_and_all_bytecode_are_private(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o755)
+            package = root / 'utils'
+            package.mkdir()
+            (package / '__init__.py').touch()
+            source_root = Path(__file__).resolve().parents[3]
+            source = package / 'answer_material_policy.py'
+            shutil.copyfile(source_root / 'utils/answer_material_policy.py', source)
+            subprocess.run([sys.executable, '-O', '-m', 'py_compile', str(source)], check=True)
+            helper = source_root / 'scripts/containerized/agent_permissions.py'
+            result = subprocess.run([sys.executable, '-c', '''
+import importlib.util, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.spec_from_file_location('permissions', sys.argv[2])
+permissions = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(permissions)
+permissions.protect_answer_policy()
+from utils import answer_material_policy as policy
+paths = [Path(policy.__file__), *Path(policy.__file__).parent.glob('__pycache__/answer_material_policy.*.pyc')]
+assert len(paths) >= 3, paths
+assert all(path.stat().st_mode & 0o777 == 0o600 for path in paths)
+os.setgroups([])
+os.setgid(65532)
+os.setuid(65532)
+assert policy.protected_source('https://github.com/FlameEstimate/BenchTasksCollv3-finalpool')
+assert not policy.protected_source('https://github.com/example/ordinary-project')
+for path in paths:
+    try:
+        path.read_bytes()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(f'agent can read {path}')
+child = subprocess.run([sys.executable, '-c', 'from utils import answer_material_policy'],
+    cwd=sys.argv[1], capture_output=True, text=True)
+assert child.returncode != 0 and 'PermissionError' in child.stderr, child.stderr
+print('policy remains active; agent source/cache reads and fresh import denied')
+''', str(root), str(helper)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Trusted tools and the grader still run as root and can import it afresh.
+            subprocess.run([sys.executable, '-c', 'from utils import answer_material_policy'],
+                           cwd=root, check=True)
+
+    def test_policy_source_cannot_be_a_symbolic_link(self):
+        from utils import answer_material_policy
+        from scripts.containerized.agent_permissions import protect_answer_policy
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'original.py'
+            source.write_text('private source')
+            alias = root / 'answer_material_policy.py'
+            alias.symlink_to(source)
+            with patch.object(answer_material_policy, '__file__', str(alias)), \
+                 patch.object(answer_material_policy, '__cached__', None):
+                with self.assertRaisesRegex(RuntimeError, 'root-owned regular file'):
+                    protect_answer_policy()
+            self.assertEqual(source.stat().st_mode & 0o777, 0o644)
 
 
 class RuntimeResourceTests(unittest.TestCase):
