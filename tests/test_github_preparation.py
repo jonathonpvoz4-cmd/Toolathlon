@@ -53,13 +53,60 @@ def test_waiting_claim_does_not_start_preprocess(task, monkeypatch):
     assert calls == ['POST', 'wait', 'POST', 'preprocess', 'DELETE']
 
 
-@pytest.mark.parametrize('status', [429, 404, 503])
+@pytest.mark.parametrize('status', [404, 503])
 def test_unavailable_admission_never_starts_child(task, monkeypatch, status):
     calls = []
     monkeypatch.setattr(preparation.requests, 'request', lambda method, *a, **kw: calls.append(method) or Response(status if method == 'POST' else 200))
     monkeypatch.setattr(preparation.subprocess, 'Popen', lambda *_: pytest.fail('child must not start'))
-    assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == (75 if status == 429 else 1)
+    assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == 1
     assert calls == ['POST', 'DELETE']
+
+
+@pytest.mark.parametrize('retry_after,delay', [('18', 18), ('38', 38), ('0', 1), ('', 5), ('invalid', 5)])
+def test_cooldown_waits_before_starting_preprocess(task, monkeypatch, retry_after, delay):
+    events = []; now = [0]
+    monkeypatch.setattr(preparation.time, 'monotonic', lambda: now[0])
+    def sleep(seconds):
+        events.append(('wait', seconds)); now[0] += seconds
+    monkeypatch.setattr(preparation.time, 'sleep', sleep)
+    limited = Response(429); limited.headers = {'Retry-After': retry_after}
+    responses = iter([limited, Response(409), Response(200), Response(200)])
+    monkeypatch.setattr(preparation.requests, 'request',
+                        lambda method, *a, **kw: events.append(method) or next(responses))
+    class Child:
+        def wait(self): events.append('preprocess'); return 0
+        def poll(self): return 0
+    monkeypatch.setattr(preparation.subprocess, 'Popen', lambda command: Child())
+    assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == 0
+    assert events == ['POST', ('wait', delay), 'POST', ('wait', 5), 'POST', 'preprocess', 'DELETE']
+
+
+@pytest.mark.parametrize('retry_after,expected_claims', [('60', 10), ('3600', 1)])
+def test_cooldown_has_one_bounded_admission_budget(task, monkeypatch, retry_after, expected_claims):
+    now = [0]; methods = []
+    monkeypatch.setattr(preparation.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(preparation.time, 'sleep', lambda seconds: now.__setitem__(0, now[0] + seconds))
+    def request(method, *args, **kwargs):
+        methods.append(method)
+        response = Response(429 if method == 'POST' else 200)
+        response.headers = {'Retry-After': retry_after}
+        return response
+    monkeypatch.setattr(preparation.requests, 'request', request)
+    monkeypatch.setattr(preparation.subprocess, 'Popen', lambda *_: pytest.fail('child must not start'))
+    assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == 75
+    assert methods == ['POST'] * expected_claims + ['DELETE']
+    assert now[0] < 600
+
+
+def test_cancel_during_cooldown_does_not_start_initializer(task, monkeypatch):
+    handlers = {}; methods = []
+    monkeypatch.setattr(preparation.signal, 'signal', lambda sig, handler: handlers.setdefault(sig, handler))
+    monkeypatch.setattr(preparation.requests, 'request',
+                        lambda method, *a, **kw: methods.append(method) or Response(429 if method == 'POST' else 200))
+    monkeypatch.setattr(preparation.time, 'sleep', lambda _: handlers[signal.SIGTERM](signal.SIGTERM, None))
+    monkeypatch.setattr(preparation.subprocess, 'Popen', lambda *_: pytest.fail('child must not start'))
+    assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == 130
+    assert methods == ['POST', 'DELETE']
 
 
 def test_limited_initialization_defers_internal_retry(task, monkeypatch):

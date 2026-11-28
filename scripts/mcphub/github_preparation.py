@@ -72,15 +72,24 @@ def run(command, task_dir, container, runtime):
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, cancel)
         while True:
+            if time.monotonic() >= deadline:
+                print('[github-preparation] admission wait exceeded 600s; preprocessing deferred', flush=True)
+                return 75
             response = call('POST')
             if response.status_code == 200 and response.json().get('success') is True:
                 acquired = True
                 print('[github-preparation] acquired account slot', flush=True)
                 break
             if response.status_code == 429:
-                print('[github-preparation] account cooling down; preprocessing deferred; Retry-After=' +
-                      response.headers.get('Retry-After', 'unknown'), flush=True)
-                return 75
+                retry_after = response.headers.get('Retry-After', '')
+                delay = max(1, int(retry_after)) if retry_after.isascii() and retry_after.isdigit() else 5
+                if delay >= deadline - time.monotonic():
+                    print('[github-preparation] account cooldown exceeds remaining 600s admission budget; '
+                          'preprocessing deferred', flush=True)
+                    return 75
+                print(f'[github-preparation] account cooling down; waiting {delay}s before requesting slot', flush=True)
+                time.sleep(delay)
+                continue
             if response.status_code != 409:
                 raise RuntimeError(f'GitHub preparation admission failed (HTTP {response.status_code})')
             if time.monotonic() >= deadline:
