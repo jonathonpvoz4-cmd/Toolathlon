@@ -34,7 +34,7 @@ class GithubAPIProxy:
 
     async def start(self):
         self.http = httpx.AsyncClient(timeout=hub_http_timeout(), trust_env=False, follow_redirects=False)
-        app = web.Application(client_max_size=64*1024*1024)
+        app = web.Application(client_max_size=0)
         app.router.add_route('*', '/{path:.*}', self.handle)
         self.runner = web.AppRunner(app, access_log=None)
         try:
@@ -103,6 +103,8 @@ class GithubAPIProxy:
         headers['X-MCPHub-Stage'] = 'tool'
         if os.getenv('MCPHUB_TASK_ID'):
             headers['X-MCPHub-Task-Id'] = os.environ['MCPHUB_TASK_ID']
+        if os.getenv('MCPHUB_GITHUB_LEASE'):
+            headers['X-MCPHub-Github-Lease'] = os.environ['MCPHUB_GITHUB_LEASE']
         url = (self.settings.root+'/api/workspace-runs/'+os.environ['MCPHUB_RUN_ID']+
                '/http/github/'+binding+relative)
         try:

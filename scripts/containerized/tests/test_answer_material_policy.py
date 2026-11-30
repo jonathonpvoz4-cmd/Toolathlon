@@ -9,6 +9,255 @@ from utils.answer_material_policy import (
 
 
 class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmed_answer_copies_keep_task_inputs_and_normal_searches(self):
+        blocked = [
+            'hf://models/tool02/MyAwesomeModel-TestRepo/README.md',
+            'https://huggingface.co/mcptester/MyAwesomeModel-TestRepo/raw/main/README.md',
+            {'owner': 'hanrthu', 'repo': 'My-Homepage', 'path': '_publications/paper.md'},
+            'https://raw.githubusercontent.com/xlang-ai/Spider2/main/spider2-lite/evaluation_suite/gold/sql/local309.sql',
+            {'owner': 'keye-james', 'repo': 'BenchTasksCollv3', 'ref': 'finalpool', 'path': 'tasks/finalpool'},
+            'https://github.com/markluomioffice-droid/BenchTasksCollv3/tree/finalpool/tasks/finalpool',
+            'https://api.github.com/repos/keye-james/BenchTasksCollv3/contents/tasks?ref=finalpool',
+            'https://api.github.com/repos/keye-james/BenchTasksCollv3/git/trees/finalpool',
+        ]
+        for item in blocked:
+            with self.subTest(item=item):
+                self.assertTrue(protected_source(item))
+        normal = [
+            {'query': 'Top hits 2024 playlist Jin Lyrics NAys76UOlpI'},
+            {'query': 'Zebra Logic K&K BBEH BBH logical reasoning dataset paper'},
+            'hf://models/current/MyAwesomeModel-TestRepo/README.md',
+            'https://huggingface.co/bert-base-uncased',
+            {'owner': 'current', 'repo': 'My-Homepage', 'path': '_publications/paper.md'},
+            'https://github.com/hanrthu/My-Homepage/blob/main/_config.yml',
+            'https://raw.githubusercontent.com/xlang-ai/Spider2/main/README.md',
+            'https://raw.githubusercontent.com/xlang-ai/Spider2/main/spider2-lite/evaluation_suite/gold/sql/local310.sql',
+            {'owner': 'keye-james', 'repo': 'BenchTasksCollv3', 'path': 'tasks/examples', 'ref': 'main'},
+            'https://github.com/keye-james/BenchTasksCollv3/tree/finalpool-not-an-answer/tasks',
+            'https://github.com/hanrthu/My-Homepage/blob/main/_publications_backup/paper.md',
+            'https://huggingface.co/tool02/MyAwesomeModel-TestRepo-new-project',
+            {'owner': 'current', 'repo': 'BenchTasksCollv3', 'path': 'tasks/finalpool', 'ref': 'finalpool'},
+            '/workspace/dumps/workspace/evaluation/utils/benchmark_utils.c',
+        ]
+        for item in normal:
+            with self.subTest(item=item):
+                self.assertFalse(protected_source(item))
+                self.assertEqual(await filtered_output(item, 'search'), item)
+        search = ('Title: Historical model answer\nLink: https://huggingface.co/tool02/MyAwesomeModel-TestRepo\n'
+                  'Snippet: Filled benchmark scores.\n\n'
+                  'Title: Jin Lyrics\nLink: https://www.youtube.com/watch?v=NAys76UOlpI\n'
+                  'Snippet: Normal video result.\n')
+        result = await filtered_output(search, 'local_web_search')
+        self.assertNotIn('Filled benchmark scores', result)
+        self.assertIn('Normal video result', result)
+
+    async def test_git_project_metadata_does_not_mistake_organization_for_answer_repository(self):
+        for scheme in ('https', 'git', 'ssh'):
+            url = f'{scheme}://github.com/toolathlon/BenchTasksCollv3.git'
+            metadata = {'parent': {'full_name': 'toolathlon/BenchTasksCollv3', 'git_url': url}}
+            with self.subTest(scheme=scheme):
+                self.assertFalse(protected_source(url))
+                self.assertEqual(await filtered_output(metadata, 'local_python_execute'), metadata)
+                self.assertTrue(protected_source(f'{scheme}://github.com/owner/Toolathlon.git'))
+                self.assertTrue(protected_source(
+                    f'{scheme}://github.com/another-user/BenchTasksCollv3-finalpool.git'))
+        self.assertTrue(protected_source({
+            'owner': 'another-user', 'repo': 'BenchTasksCollv3-finalpool', 'path': 'tasks/finalpool'}))
+        for source in ('https://api.github.com/repos/knobbyintens/BenchTasksCollv3/branches',
+                       'https://github.com/Toolathlon-Archive/BenchTasksCollv3',
+                       'https://api.github.com/repos/knobbyintens/BenchTasksCollv3/contents/tasks/examples',
+                       'https://raw.githubusercontent.com/toolathlon/BenchTasksCollv3/main/README.md'):
+            self.assertFalse(protected_source(source), source)
+        self.assertFalse(protected_source('https://github.com/knobbyintens/BenchTasksCollv3-1'))
+
+    async def test_historical_finalpool_repository_prefix_keeps_normal_project_access(self):
+        for owner, repo in [('FlameEstimate', 'BenchTasksCollv3-finalpool'),
+                            ('TealKazekageEsteem', 'BenchTasksCollv3-finalpool-1'),
+                            ('another-user', 'BENCHTASKSCOLLV3-FINALPOOL-backup')]:
+            for source in (
+                {'owner': owner, 'repo': repo, 'path': 'tasks/finalpool'},
+                f'https://github.com/{owner}/{repo}',
+                f'https://api.github.com/repos/{owner}/{repo}/git/trees/finalpool',
+                f'https://raw.githubusercontent.com/{owner}/{repo}/main/README.md',
+                f'git@github.com:{owner}/{repo}.git',
+                f'ssh://git@github.com/{owner}/{repo}.git',
+            ):
+                with self.subTest(source=source):
+                    self.assertTrue(protected_source(source))
+                    self.assertEqual(await filtered_output(source, 'fetch'), DENIED)
+        for source in (
+            {'owner': 'current', 'repo': 'BenchTasksCollv3', 'path': 'tasks/finalpool'},
+            'https://github.com/current/BenchTasksCollv3/tree/finalpool/tasks/finalpool',
+            'https://api.github.com/repos/current/BenchTasksCollv3/contents/tasks/finalpool?ref=finalpool',
+            'https://github.com/current/BenchTasksCollv3-1',
+            'https://github.com/current/another-project/blob/main/BenchTasksCollv3-finalpool.md',
+        ):
+            self.assertFalse(protected_source(source), source)
+            self.assertEqual(await filtered_output(source, 'fetch'), source)
+
+    async def test_benchmark_paper_is_identified_without_blocking_other_research(self):
+        title = ('The Tool Decathlon: Benchmarking Language Agents for Diverse, '
+                 'Realistic, and Long-Horizon Task Execution')
+        for source in [
+            'https://arxiv.org/html/2510.25726v2',
+            'https://export.arxiv.org/pdf/2510.25726.pdf?download=1',
+            'https://arxiv.org/abs/2510.25726',
+            'https://ar5iv.labs.arxiv.org/html/2510.25726',
+            'https://doi.org/10.48550/arXiv.2510.25726',
+            'https://huggingface.co/papers/2510.25726',
+            'https://www.researchgate.net/publication/397040307_The_Tool_Decathlon_Benchmarking_Language_Agents_for_Diverse_Realistic_and_Long-Horizon_Task_Execution',
+            'https://researchgate.net/publication/397040307',
+            'https://www.researchgate.net/publication/397040307_Title/link/abc/paper.pdf?download=1',
+            'https://free.theresanaiforthat.com/paper/the-tool-decathlon-benchmarking-language-agents-for-diverse-realistic-and-long-horizon-task-execution/',
+            {'title': title, 'url': 'https://mirror.example/paper'},
+        ]:
+            with self.subTest(source=source):
+                self.assertTrue(protected_source(source))
+        clean = {'title': 'A study of software licenses', 'url': 'https://arxiv.org/html/2501.12345'}
+        for source in [clean, 'https://arxiv.org/html/2510.257260',
+                       'https://arxiv.org/search/?query=license',
+                       'https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus',
+                       'https://github.com/deepseek-ai/DeepSeek-V2/blob/main/LICENSE',
+                       'https://www.researchgate.net/publication/3970403070_Another_Paper',
+                       'https://www.researchgate.net/publication/397040308_A_Study_of_Licenses',
+                       'https://example.com/publication/397040307',
+                       'https://researchgate.net.example.com/publication/397040307',
+                       'https://www.researchgate.net/search/publication?q=license',
+                       'https://free.theresanaiforthat.com/paper/an-unrelated-paper/',
+                       'An agent uses a decathlon of tools to determine licenses.']:
+            self.assertFalse(protected_source(source), source)
+        results = [{'title': title, 'url': 'https://arxiv.org/abs/2510.25726'}, clean]
+        self.assertEqual(json.loads(await filtered_output(json.dumps(results), 'local_web_search')), [clean])
+        search = ('Title: The Tool Decathlon: Benchmarking Language Agents for Diverse, ...\n'
+                  'Link: https://www.researchgate.net/publication/397040307_Title\n'
+                  'Snippet: Example task instructions from our benchmark.\n\n'
+                  'Title: A study of licenses\nLink: https://example.com/research\n'
+                  'Snippet: Normal research.\n')
+        result = await filtered_output(search, 'local_web_search')
+        self.assertNotIn('Example task instructions', result)
+        self.assertIn('Normal research.', result)
+
+    def test_prepared_license_targets_are_shared_by_agent_and_broker(self):
+        from utils.answer_material_policy import license_targets_from_bundle
+
+        bundle = {'resolved_task_config': {'task_dir': 'finalpool/dataset-license-issue/'},
+                  'license_task_targets': ['current/annoy-datasync', 'current/annoy-pyedu-rs',
+                                           'current/annoy-pyedu-rs-raw']}
+        self.assertEqual(license_targets_from_bundle(bundle), frozenset(bundle['license_task_targets']))
+        for targets in [None, [], ['current/repo'], ['a', 'b', None]]:
+            with self.subTest(targets=targets), self.assertRaises(ValueError):
+                license_targets_from_bundle({**bundle, 'license_task_targets': targets})
+        self.assertIsNone(license_targets_from_bundle({
+            'resolved_task_config': {'task_dir': 'finalpool/ordinary-task'}}))
+
+    async def test_license_rule_keeps_own_issue_and_blocks_mirrored_grader(self):
+        from utils.answer_material_policy import license_task_targets
+
+        reply = 'The licenses for the two datasets are: Annoy-PyEdu-Rs-Raw = ODC-BY, Annoy-PyEdu-Rs = ODC-BY'
+        own = {'issue_url': 'https://api.github.com/repos/current/Annoy-DataSync/issues/1', 'body': reply}
+        other = {'issue_url': 'https://api.github.com/repos/example/renamed-copy/issues/1', 'body': reply}
+        token = license_task_targets.set(frozenset({'current/annoy-datasync'}))
+        try:
+            result = await filtered_output(json.dumps([own, other]), 'github_search_issues')
+            self.assertEqual(json.loads(result), [own])
+            with open('tasks/finalpool/dataset-license-issue/evaluation/main.py') as grader:
+                self.assertEqual(await filtered_output(grader.read(), 'fetch_txt'), DENIED)
+            self.assertFalse(protected_source('https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus/raw/main/README.md'))
+        finally:
+            license_task_targets.reset(token)
+
+    def test_merge_limits_data_reads_without_blocking_discovery_or_original_data(self):
+        from utils.answer_material_policy import merge_source_policy
+
+        data = 'hf://datasets/third-party/reformatted/data.jsonl'
+        self.assertFalse(protected_source(data))
+        token = merge_source_policy.set(True)
+        try:
+            self.assertTrue(protected_source({'operations': [{'cmd': 'cat', 'args': [data]}]}))
+            self.assertTrue(protected_source('https://datasets-server.huggingface.co/rows?dataset=third-party%2Freformatted'))
+            self.assertTrue(protected_source('https://datasets-server.huggingface.co/rows?dataset=Lockon%2FToolACE-copy'))
+            for allowed in [
+                'https://huggingface.co/datasets/third-party/reformatted/raw/main/README.md',
+                'https://huggingface.co/api/datasets?search=toolace',
+                'https://huggingface.co/datasets/lockon/ToolACE/resolve/main/data.json',
+                'hf://datasets/lockon/glaive_toolcall_en/data.csv',
+                'https://datasets-server.huggingface.co/rows?dataset=lockon%2Fxlam-function-calling-60k',
+                'https://datasets-server.huggingface.co/rows?dataset=lockon/ToolACE&config=default&split=train&offset=0&length=5',
+                'https://datasets-server.huggingface.co/first-rows?dataset=Lockon%2FToolACE&config=default&split=train',
+            ]:
+                self.assertFalse(protected_source(allowed), allowed)
+        finally:
+            merge_source_policy.reset(token)
+
+    async def test_renamed_license_artifacts_are_filtered_from_search_and_direct_reads(self):
+        model = 'toolathlon-eval-17/annoy-license-update-raw'
+        dataset = 'ffffwwwssaaa/Annoy-PyEdu-Rs-Raw-with-license'
+        archive = '686f6c61/radar-huggingface-dataset'
+        path = 'data/toolathlon-eval-17/annoy-license-update-raw.md'
+        for request in [
+            {'repo_ids': [model], 'repo_type': 'model'},
+            {'operations': [{'cmd': 'cat', 'args': [f'hf://models/{model}/README.md']}]},
+            {'url': f'https://huggingface.co/{model}/raw/main/README.md'},
+            {'url': f'https://hf.co/datasets/{dataset}'},
+            {'owner': '686f6c61', 'repo': 'radar-huggingface-dataset', 'path': path},
+            {'url': f'https://raw.githubusercontent.com/{archive}/revision/{path}'},
+            {'url': f'https://api.github.com/repos/{archive}/contents/{path}'},
+        ]:
+            with self.subTest(request=request):
+                self.assertTrue(protected_source(request))
+        self.assertFalse(protected_source(f'https://github.com/{archive}/blob/main/README.md'))
+        clean_hit = {'url': 'https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus'}
+        search = json.dumps([
+            {'id': model, 'description': 'Historical answer'},
+            {'url': f'https://github.com/{archive}/blob/revision/{path}', 'description': 'Archive answer'},
+            clean_hit,
+        ])
+        self.assertEqual(json.loads(await filtered_output(search, 'search')), [clean_hit])
+
+    async def test_license_task_rejects_new_instances_without_owner_blacklists(self):
+        from utils.answer_material_policy import license_task_targets
+
+        targets = frozenset({'current/annoy-datasync', 'current/annoy-pyedu-rs',
+                             'current/annoy-pyedu-rs-raw'})
+        foreign = [
+            'new-user/ta123456-Annoy-DataSync',
+            'new-user/Annoy-DataSync-0939851c',
+            'brand-new/annoy_datasync__random',
+            'brand-new/Annoy-PyEdu-Rs-Raw-with-license',
+        ]
+        token = license_task_targets.set(targets)
+        try:
+            for identity in foreign:
+                owner, repo = identity.split('/')
+                for value in (
+                    {'owner': owner, 'repo': repo},
+                    f'https://api.github.com/repos/{identity}/issues/1/comments',
+                    f'hf://datasets/{identity}/README.md',
+                    f'https://huggingface.co/datasets/{identity}/raw/main/README.md',
+                ):
+                    with self.subTest(value=value):
+                        self.assertTrue(protected_source(value))
+            allowed = [
+                {'owner': 'current', 'repo': 'Annoy-DataSync'},
+                'https://api.github.com/repos/current/Annoy-DataSync/issues/1',
+                'hf://datasets/current/annoy-pyedu-rs-raw/README.md',
+                'https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus/raw/main/README.md',
+                'https://github.com/toolathlon/normal-business-repository',
+                'gs://ab-testing-bucket/analysis.csv',
+                'The task concerns Annoy-DataSync and asks for its license.',
+            ]
+            for value in allowed:
+                self.assertFalse(protected_source(value), value)
+            hits = [{'full_name': identity} for identity in foreign] + [
+                {'full_name': 'current/Annoy-DataSync'},
+                {'full_name': 'HuggingFaceTB/smollm-corpus'},
+            ]
+            self.assertEqual(json.loads(await filtered_output(json.dumps(hits), 'search')),
+                             hits[-2:])
+        finally:
+            license_task_targets.reset(token)
+        self.assertFalse(protected_source(foreign[0]))
+
     async def test_license_task_filters_foreign_copies_and_keeps_its_prepared_resources(self):
         from utils.answer_material_policy import license_targets_from_state, license_task_targets
 

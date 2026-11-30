@@ -32,6 +32,8 @@ class ProviderError(Exception):
     (503, {'error': {'status': 'STOPPED', 'message': 'deployment stopped'}}, 'service_stopped'),
     (429, {'error': {'message': 'rate limit exceeded per minute'}}, None),
     (500, {'message': 'Internal server error'}, None),
+    (500, {'message': 'can not find service: model-123'}, None),
+    (500, {'message': '[serviceId: model-123] can not find instance group: group-123'}, None),
     (502, {'message': 'Bad gateway'}, None),
     (503, {'message': 'Service unavailable'}, None),
     (504, {'message': 'Upstream Service Timeout'}, None),
@@ -70,11 +72,12 @@ async def test_real_retry_method_stops_immediately_only_for_fatal_errors(tmp_pat
     method = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'get_response')
     node = ast.ClassDef(name='Retry', bases=[ast.Name(id='Base', ctx=ast.Load())], keywords=[], body=[method], decorator_list=[])
     from utils.api_model.interrupted_stream import ModelOutputInterrupted, agent_budget_state
+    from utils.api_model.request_limits import TASK_MODEL_BUDGET_EXHAUSTED
     from time import monotonic
     truncated = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TruncatedStreamError")
     namespace = {'Base': Base, 'asyncio': asyncio, 'raise_if_fatal': raise_if_fatal,
                  'ModelOutputInterrupted': ModelOutputInterrupted, 'agent_budget_state': agent_budget_state,
-                 'monotonic': monotonic}
+                 'monotonic': monotonic, 'TASK_MODEL_BUDGET_EXHAUSTED': TASK_MODEL_BUDGET_EXHAUSTED}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[truncated, node], type_ignores=[])), '<retry>', 'exec'), namespace)
     model = namespace['Retry']()
     model.retry_times, model.retry_delay, model.debug = 10, 0, False
@@ -157,6 +160,51 @@ async def test_fatal_error_during_an_ordinary_retry_remains_resumable(tmp_path, 
         await scheduler.run_single_task('finalpool/task', 'full', 'm', 'unified', '200', dump_path=str(tmp_path/'run1'))
     assert retry_marker(tmp_path/'run1/finalpool/task').exists()
     assert not has_terminal_result(tmp_path/'run1/finalpool/task')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('api_retry,copy_fails', [(False, False), (True, False), (True, True)])
+async def test_stopped_marker_does_not_require_overwriting_an_agent_owned_file(tmp_path, monkeypatch, api_retry, copy_fails):
+    from test_task_api_retry import api_failure
+    scheduler = scheduler_class()(None, 1)
+    target = tmp_path/'run1/finalpool/task'/MARKER
+    write_text = Path.write_text
+    payload = {'reason': 'service_stopped', 'status_code': 503}
+    calls = []
+
+    async def execute(command, log_file, **kwargs):
+        directory = Path(log_file).parent
+        calls.append(directory)
+        if api_retry and '_api_retry' not in str(directory):
+            api_failure(directory)
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            write_text(directory/MARKER, json.dumps(payload))
+            if api_retry:
+                write_text(target, '{"reason":"authentication_failed","status_code":401}')
+        return {'success': False, 'returncode': 1}
+
+    def refuse_overwrite(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError('agent-owned marker')
+        return write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'write_text', refuse_overwrite)
+    if copy_fails:
+        def refuse_temporary(*args, **kwargs):
+            raise PermissionError('checkpoint directory is not writable')
+        monkeypatch.setattr('tempfile.NamedTemporaryFile', refuse_temporary)
+    monkeypatch.setitem(scheduler._execute_task.__globals__, 'run_command_async', execute)
+    with pytest.raises(FatalModelAPIError, match='service_stopped'):
+        await scheduler.run_single_task('finalpool/task', 'full', 'm', 'unified', '200',
+                                        dump_path=str(tmp_path/'run1'))
+    assert json.loads(target.read_text()) == (
+        {'reason': 'authentication_failed', 'status_code': 401} if copy_fails else payload)
+    assert not has_terminal_result(target.parent)
+    with pytest.raises(FatalModelAPIError, match='service_stopped'):
+        await scheduler.run_single_task('finalpool/next', 'full', 'm', 'unified', '200',
+                                        dump_path=str(tmp_path/'run1'))
+    assert len(calls) == (2 if api_retry else 1)
 
 
 @pytest.mark.asyncio

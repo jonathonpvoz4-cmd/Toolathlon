@@ -378,12 +378,28 @@ class AsyncTaskScheduler:
                 reason = payload.get('reason')
                 if reason not in {'authentication_failed', 'billing_exhausted', 'service_stopped'}:
                     raise RuntimeError('Invalid model API circuit breaker marker')
-                # A fatal error in a retry must also make the formal checkpoint
-                # resumable, even if its ordinary API retry was already spent.
-                task_result_dir.mkdir(parents=True, exist_ok=True)
-                (task_result_dir / MARKER).write_text(json.dumps(payload))
                 self._fatal_model_api = FatalModelAPIError(
                     f'Model API circuit breaker: {reason}; stopping this Job. Restore service then Resume.')
+                # The task already wrote its marker. Only copy it when an API
+                # retry uses a separate directory; replace files owned by the agent.
+                target = task_result_dir / MARKER
+                if target != marker:
+                    import tempfile
+                    temporary = None
+                    try:
+                        task_result_dir.mkdir(parents=True, exist_ok=True)
+                        with tempfile.NamedTemporaryFile(mode='w', dir=task_result_dir, delete=False) as file:
+                            temporary = Path(file.name)
+                            json.dump(payload, file)
+                        temporary.replace(target)
+                    except OSError as error:
+                        print(f'Could not preserve model API circuit breaker marker: {error}', flush=True)
+                    finally:
+                        if temporary is not None:
+                            try:
+                                temporary.unlink(missing_ok=True)
+                            except OSError as error:
+                                print(f'Could not remove temporary circuit breaker marker: {error}', flush=True)
                 print(str(self._fatal_model_api), flush=True)
                 raise self._fatal_model_api
 

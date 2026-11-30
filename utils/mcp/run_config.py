@@ -5,7 +5,7 @@ from utils.mcp.workspace_credentials import CredentialError
 
 
 def run_config_file(name: str) -> Path:
-    if name not in {'hub-http-routes.json', 'hub-account-values.json'}:
+    if name not in {'hub-http-routes.json', 'hub-account-values.json', 'hub-github-pool.json'}:
         raise CredentialError('Unsupported Hub run configuration file')
     import configs
     origin = getattr(configs, '__file__', None)

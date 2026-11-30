@@ -18,6 +18,7 @@ async def gateway(monkeypatch):
     monkeypatch.setenv('MCPHUB_RUN_ID','run-a')
     monkeypatch.setenv('MCPHUB_RUN_TOKEN','run-capability')
     monkeypatch.setenv('MCPHUB_TASK_ID','finalpool/example')
+    monkeypatch.setenv('MCPHUB_GITHUB_LEASE', 'a'*32)
     calls=[]
     async def handle(request):
         binding=request.match_info['binding'];path=request.match_info['path']
@@ -27,7 +28,7 @@ async def gateway(monkeypatch):
         if path=='graphql':return web.json_response({'data':{'viewer':{'login':'fixture'}}})
         if '/contents/' in path:return web.json_response({'type':'file','sha':'abc','size':5,'name':'README.md','path':'README.md'})
         return web.json_response({'login':'fixture','id':123,'permissions':{'pull':True,'push':True}})
-    app=web.Application();app.router.add_route('*','/api/workspace-runs/run-a/http/github/{binding}/{path:.*}',handle)
+    app=web.Application(client_max_size=0);app.router.add_route('*','/api/workspace-runs/run-a/http/github/{binding}/{path:.*}',handle)
     runner=web.AppRunner(app,access_log=None);await runner.setup();await web.TCPSite(runner,'127.0.0.1',0).start()
     settings=SimpleNamespace(root=f'http://127.0.0.1:{runner.addresses[0][1]}',headers={
         'Authorization':'Bearer hub-group-key','X-MCPHub-Run-Token':'run-capability'})
@@ -49,11 +50,25 @@ async def test_proxy_is_authenticated_and_preserves_routes_and_payload(gateway):
             assert calls[-1]['headers']['Authorization']=='Bearer hub-group-key'
             assert calls[-1]['headers']['X-MCPHub-Run-Token']=='run-capability'
             assert calls[-1]['headers']['X-MCPHub-Stage']=='tool'
+            assert calls[-1]['headers']['X-MCPHub-Github-Lease']=='a'*32
         count=len(calls)
         assert (await client.get('http://untrusted.invalid/api/v3/user',headers={'Authorization':'Bearer '+proxy.token})).status_code==403
         assert len(calls)==count
     assert proxy.environment['GITHUB_PERSONAL_ACCESS_TOKEN']==proxy.token
     assert 'run-capability' not in repr(proxy.environment)
+
+
+@pytest.mark.asyncio
+async def test_github_proxy_forwards_request_above_former_64mb_budget(gateway):
+    import hashlib
+    proxy,calls=gateway
+    body=b'x'*(64*1024*1024+1)
+    async with httpx.AsyncClient(trust_env=False,proxy=proxy.proxy_url,timeout=30) as client:
+        result=await client.post('http://'+HOST+'/api/uploads/repos/a/b/releases/1/assets',content=body,
+                                headers={'Authorization':'Bearer '+proxy.token})
+        assert result.status_code==200
+    assert len(calls[-1]['body'])==len(body)
+    assert hashlib.sha256(calls[-1]['body']).digest()==hashlib.sha256(body).digest()
 
 
 @pytest.mark.asyncio
@@ -76,3 +91,4 @@ async def test_original_go_binary_keeps_schema_and_uses_hub_without_real_credent
         assert not result.isError
         assert any(call['binding']=='raw' for call in calls)
     assert all(call['headers']['Authorization']=='Bearer hub-group-key' for call in calls)
+    assert all(call['headers']['X-MCPHub-Github-Lease']=='a'*32 for call in calls)

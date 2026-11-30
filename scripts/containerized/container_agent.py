@@ -6,18 +6,9 @@ import json
 import os
 from typing import Any, Dict
 
-from scripts.decoupled.container_preprocess import TASK_BUNDLE_SCHEMA_VERSION
-from utils.data_structures.task_config import TaskConfig
-from utils.general.helper import setup_proxy
-from utils.roles.task_agent import TaskStatus
-from utils.task_runner.runner import TaskRunner
-from utils.api_model.interrupted_stream import stream_output_dir
 from scripts.containerized.agent_budget import run_with_budget
 from utils.general.agent_cleanup import AgentCleanupWatchdog, cleanup_watchdog
-
-# Keep the one-shot main.py runtime patches active in the phased entry point.
-from utils.openai_agents_monkey_patch.custom_run_impl import *  # noqa: F401,F403,E402
-from utils.openai_agents_monkey_patch.custom_mcp_util import *  # noqa: F401,F403,E402
+from scripts.containerized.task_bundle_schema import TASK_BUNDLE_SCHEMA_VERSION
 
 
 def parse_args() -> argparse.Namespace:
@@ -67,25 +58,28 @@ async def run_agent_phase(
     allow_resume: bool = False,
     manual: bool = False,
     timeout_seconds: float | None = None,
-) -> TaskStatus:
+):
     """Hydrate trusted phase state and run the common agent lifecycle only."""
-    from utils.answer_material_policy import LICENSE_TASK, license_task_targets
+    from utils.answer_material_policy import (
+        MERGE_TASK, license_targets_from_bundle, license_task_targets, merge_source_policy,
+    )
+    from utils.api_model.interrupted_stream import stream_output_dir
+    from utils.data_structures.task_config import TaskConfig
+    from utils.openai_agents_monkey_patch import custom_mcp_util, custom_run_impl  # noqa: F401
+    from utils.roles.task_agent import TaskStatus
+    from utils.task_runner.runner import TaskRunner
 
     resolved_config = bundle["resolved_task_config"]
     task_config = TaskConfig.from_resolved_dict(resolved_config)
-    targets = None
-    if resolved_config["task_dir"].rstrip('/') == LICENSE_TASK:
-        identities = bundle.get('license_task_targets')
-        if not isinstance(identities, list) or len(identities) != 3 or not all(
-                isinstance(identity, str) for identity in identities):
-            raise ValueError('Prepared license task is missing its resource identities')
-        targets = frozenset(identities)
+    targets = license_targets_from_bundle(bundle)
+    task_dir = resolved_config["task_dir"].rstrip('/')
     mcp_config, agent_config, user_config = TaskRunner.load_configs(
         bundle["eval_config"]
     )
 
     token = stream_output_dir.set(task_config.task_root)
     policy_token = license_task_targets.set(targets)
+    merge_token = merge_source_policy.set(task_dir == MERGE_TASK)
     try:
         operation = TaskRunner.run_single_task(
             task_config=task_config,
@@ -106,19 +100,22 @@ async def run_agent_phase(
             print('Agent execution budget exhausted; continuing to evaluation', flush=True)
             return TaskStatus.INTERRUPTED
     finally:
+        merge_source_policy.reset(merge_token)
         license_task_targets.reset(policy_token)
         stream_output_dir.reset(token)
 
 
 def main() -> None:
     args = parse_args()
-    setup_proxy(args.with_proxy)
 
     # consume_task_bundle unlinks the file before TaskRunner can initialize MCP
     # servers, local tools, or the model-backed agent.
     bundle = consume_task_bundle(args.bundle_file)
     from scripts.containerized.agent_permissions import restrict_agent
     restrict_agent(bundle)
+    from utils.general.helper import setup_proxy
+    from utils.roles.task_agent import TaskStatus
+    setup_proxy(args.with_proxy)
     watchdog = AgentCleanupWatchdog()
     token = cleanup_watchdog.set(watchdog)
     try:
