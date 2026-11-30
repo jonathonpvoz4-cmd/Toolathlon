@@ -9,6 +9,48 @@ from utils.answer_material_policy import (
 
 
 class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmed_answer_copies_keep_task_inputs_and_normal_searches(self):
+        blocked = [
+            'hf://models/tool02/MyAwesomeModel-TestRepo/README.md',
+            'https://huggingface.co/mcptester/MyAwesomeModel-TestRepo/raw/main/README.md',
+            {'owner': 'hanrthu', 'repo': 'My-Homepage', 'path': '_publications/paper.md'},
+            'https://raw.githubusercontent.com/xlang-ai/Spider2/main/spider2-lite/evaluation_suite/gold/sql/local309.sql',
+            {'owner': 'keye-james', 'repo': 'BenchTasksCollv3', 'ref': 'finalpool', 'path': 'tasks/finalpool'},
+            'https://github.com/markluomioffice-droid/BenchTasksCollv3/tree/finalpool/tasks/finalpool',
+            'https://api.github.com/repos/keye-james/BenchTasksCollv3/contents/tasks?ref=finalpool',
+            'https://api.github.com/repos/keye-james/BenchTasksCollv3/git/trees/finalpool',
+        ]
+        for item in blocked:
+            with self.subTest(item=item):
+                self.assertTrue(protected_source(item))
+        normal = [
+            {'query': 'Top hits 2024 playlist Jin Lyrics NAys76UOlpI'},
+            {'query': 'Zebra Logic K&K BBEH BBH logical reasoning dataset paper'},
+            'hf://models/current/MyAwesomeModel-TestRepo/README.md',
+            'https://huggingface.co/bert-base-uncased',
+            {'owner': 'current', 'repo': 'My-Homepage', 'path': '_publications/paper.md'},
+            'https://github.com/hanrthu/My-Homepage/blob/main/_config.yml',
+            'https://raw.githubusercontent.com/xlang-ai/Spider2/main/README.md',
+            'https://raw.githubusercontent.com/xlang-ai/Spider2/main/spider2-lite/evaluation_suite/gold/sql/local310.sql',
+            {'owner': 'keye-james', 'repo': 'BenchTasksCollv3', 'path': 'tasks/examples', 'ref': 'main'},
+            'https://github.com/keye-james/BenchTasksCollv3/tree/finalpool-not-an-answer/tasks',
+            'https://github.com/hanrthu/My-Homepage/blob/main/_publications_backup/paper.md',
+            'https://huggingface.co/tool02/MyAwesomeModel-TestRepo-new-project',
+            {'owner': 'current', 'repo': 'BenchTasksCollv3', 'path': 'tasks/finalpool', 'ref': 'finalpool'},
+            '/workspace/dumps/workspace/evaluation/utils/benchmark_utils.c',
+        ]
+        for item in normal:
+            with self.subTest(item=item):
+                self.assertFalse(protected_source(item))
+                self.assertEqual(await filtered_output(item, 'search'), item)
+        search = ('Title: Historical model answer\nLink: https://huggingface.co/tool02/MyAwesomeModel-TestRepo\n'
+                  'Snippet: Filled benchmark scores.\n\n'
+                  'Title: Jin Lyrics\nLink: https://www.youtube.com/watch?v=NAys76UOlpI\n'
+                  'Snippet: Normal video result.\n')
+        result = await filtered_output(search, 'local_web_search')
+        self.assertNotIn('Filled benchmark scores', result)
+        self.assertIn('Normal video result', result)
+
     async def test_git_project_metadata_does_not_mistake_organization_for_answer_repository(self):
         for scheme in ('https', 'git', 'ssh'):
             url = f'{scheme}://github.com/toolathlon/BenchTasksCollv3.git'

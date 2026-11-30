@@ -12,6 +12,37 @@ from scripts.containerized.agent_permissions import prepare_excel_log, stage_hom
 
 @unittest.skipUnless(os.geteuid() == 0, 'requires actual root-to-agent permission transition')
 class AnswerPolicyPermissionTests(unittest.TestCase):
+    def test_archived_attempt_is_private_but_current_workspace_is_readable(self):
+        from scripts.containerized.agent_permissions import protect_previous_attempts
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o755)
+            archive = root / 'legacy_results'
+            archive.mkdir(mode=0o755)
+            history = archive / 'history.json'
+            history.write_text('previous attempt')
+            current = root / 'workspace'
+            current.mkdir(mode=0o755)
+            (current / 'task.md').write_text('current task input')
+            protect_previous_attempts(root)
+            child = subprocess.run([sys.executable, '-c', '''
+import os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+os.setgroups([])
+os.setgid(65532)
+os.setuid(65532)
+assert (root / 'workspace/task.md').read_text() == 'current task input'
+try:
+    (root / 'legacy_results/history.json').read_text()
+except PermissionError:
+    pass
+else:
+    raise AssertionError('previous attempt remains readable')
+''', str(root)], capture_output=True, text=True)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(history.read_text(), 'previous attempt')
+
     def test_loaded_policy_works_but_source_and_all_bytecode_are_private(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

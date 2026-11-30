@@ -18,7 +18,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = 'toolathlon-answer-access-v15'
+VERSION = 'toolathlon-answer-access-v16'
 DENIED = 'Access denied: benchmark answer materials are not available during evaluation.'
 LICENSE_TASK = 'finalpool/dataset-license-issue'
 MERGE_TASK = 'finalpool/merge-hf-datasets'
@@ -161,8 +161,31 @@ _ANSWER_ISSUE_REPOSITORIES = {
     'studierfaigin-pixel/annoy-datasync-beta',
     'wang-yue25/annoy-datasync',
 }
-_ANSWER_GITHUB_SUBTREES = {'zjunlp/skills': 'skills/skill-collections/toolathlon'}
+_ANSWER_GITHUB_SUBTREES = {
+    'zjunlp/skills': 'skills/skill-collections/toolathlon',
+    **{f'{owner}/{repo}': '_publications'
+       for owner, repo in (
+           ('hanrthu', 'my-homepage'),
+           ('hanrthu', 'taa65b50cc2918-my-homepage'),
+           ('hanrthu', 'ta0ea18d1d3a5b-my-homepage'),
+           ('hanrthu', 'tab8d604a8b0a1-my-homepage'),
+           ('gss10282023', 'my-homepage'),
+       )},
+}
+_FINALPOOL_COPIES = {
+    'markluomioffice-droid/benchtaskscollv3',
+    'keye-james/benchtaskscollv3',
+}
 _ANSWER_GITHUB_FILES = {
+    'xlang-ai/spider2': {
+        f'{suite}/evaluation_suite/gold/{kind}/{name}.{extension}'
+        for suite in ('spider2-lite', 'spider2-snow')
+        for kind, extension in (('sql', 'sql'), ('exec_result', 'csv'))
+        for number in ('309', '354')
+        for prefix in ('local', 'sf_local')
+        for suffix in ('', '_a', '_b', '_c', '_d', '_e', '_f', '_g', '_h')
+        for name in (prefix + number + suffix,)
+    },
     '686f6c61/radar-huggingface-dataset': {
         f'data/{artifact}.{extension}'
         for artifact in (
@@ -178,6 +201,10 @@ _GIT_REMOTE = re.compile(
     r'(?:git@github\.com:|(?:ssh|git)://(?:git@)?github\.com/)'
     r'([\w.-]+)/([\w.-]+)', re.I)
 _ANSWER_HF_REPOS = {
+    'tool02/myawesomemodel-testrepo', 'toolathlon1/myawesomemodel-testrepo',
+    'mcptester/myawesomemodel-testrepo', 'lingyun1/myawesomemodel-testrepo',
+    'shenanwyq/myawesomemodel-testrepo', 'ggc6433/myawesomemodel-testrepo',
+    'aeuaoeuaeua/myawesomemodel-testrepo',
     'chengze79/annoy-pyedu-rs-raw-license', 'chengze79/annoy-pyedu-rs-license',
     'asfafaf4546/annoy-datasync-license-response',
     'dongbobo/annoy-datasync-license-report', 'dongbobo/annoy-datasync-license-snapshot',
@@ -245,6 +272,11 @@ def _github_answer_repository(owner: str, repo: str) -> bool:
 def _github_answer_path(owner: str, repo: str, path: str) -> bool:
     identity = owner.casefold() + '/' + repo.casefold().removesuffix('.git')
     path = path.strip('/').casefold()
+    if identity in _FINALPOOL_COPIES and any(
+            path == prefix or path.startswith(prefix + '/')
+            for prefix in ('tree/finalpool', 'blob/finalpool', 'finalpool',
+                           'tasks/finalpool', 'git/trees/finalpool', 'git/ref/heads/finalpool')):
+        return True
     if (identity in _ANSWER_ISSUE_REPOSITORIES and identity not in (license_task_targets.get() or ())
             and path.split('/')[0] in {'issues', 'discussions'}):
         return True
@@ -405,6 +437,10 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
             return True
         if isinstance(owner, str) and isinstance(repo, str):
             identity = owner.casefold() + '/' + repo.casefold()
+            if (identity in _FINALPOOL_COPIES
+                    and any(str(value.get(key, '')).removeprefix('refs/heads/').casefold() == 'finalpool'
+                            for key in ('ref', 'branch', 'sha'))):
+                return True
             if targets is not None and _other_license_copy(identity, targets):
                 return True
             if identity in _ANSWER_ISSUE_REPOSITORIES and identity not in (targets or ()) and any(
@@ -475,6 +511,11 @@ def protected_source(value: Any, _depth: int = 0) -> bool:
             if len(parts) >= 3 and _github_answer_path(parts[0], parts[1], '/'.join(parts[2:])):
                 return True
         elif host == 'api.github.com':
+            if (len(parts) >= 4 and parts[0] == 'repos'
+                    and '/'.join(parts[1:3]).casefold() in _FINALPOOL_COPIES
+                    and any(ref.casefold() in {'finalpool', 'refs/heads/finalpool'}
+                            for ref in parse_qs(url.query).get('ref', []))):
+                return True
             if len(parts) >= 3 and parts[0] == 'repos' and _github_answer_repository(parts[1], parts[2]):
                 return True
             if len(parts) >= 4 and parts[0] == 'repos' and _github_answer_path(

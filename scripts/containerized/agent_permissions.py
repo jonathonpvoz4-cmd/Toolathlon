@@ -118,6 +118,18 @@ def protect_test_materials(root: Path) -> None:
             directory.chmod(0o700)
 
 
+def protect_previous_attempts(output: Path) -> None:
+    """Keep runner archives available for auditing, outside the agent identity."""
+    archive = output / 'legacy_results'
+    if archive.is_symlink():
+        archive.unlink()
+    elif archive.exists():
+        if not archive.is_dir():
+            raise RuntimeError('Previous-attempt archive must be a directory')
+        os.chown(archive, 0, 0)
+        archive.chmod(0o700)
+
+
 def protect_answer_policy() -> None:
     """Load the policy before dropping privileges; deny child processes its code."""
     from utils import answer_material_policy
@@ -188,6 +200,7 @@ def restrict_agent(bundle: dict) -> None:
             raise RuntimeError('Task sources must be root-owned')
         tasks.chmod(0o700)
     _own_tree(workspace)
+    protect_previous_attempts(output)
     os.chown(output, 0, AGENT_GID)
     output.chmod(0o1770)
     for path in output.iterdir():
