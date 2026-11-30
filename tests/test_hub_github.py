@@ -28,7 +28,7 @@ async def gateway(monkeypatch):
         if path=='graphql':return web.json_response({'data':{'viewer':{'login':'fixture'}}})
         if '/contents/' in path:return web.json_response({'type':'file','sha':'abc','size':5,'name':'README.md','path':'README.md'})
         return web.json_response({'login':'fixture','id':123,'permissions':{'pull':True,'push':True}})
-    app=web.Application();app.router.add_route('*','/api/workspace-runs/run-a/http/github/{binding}/{path:.*}',handle)
+    app=web.Application(client_max_size=0);app.router.add_route('*','/api/workspace-runs/run-a/http/github/{binding}/{path:.*}',handle)
     runner=web.AppRunner(app,access_log=None);await runner.setup();await web.TCPSite(runner,'127.0.0.1',0).start()
     settings=SimpleNamespace(root=f'http://127.0.0.1:{runner.addresses[0][1]}',headers={
         'Authorization':'Bearer hub-group-key','X-MCPHub-Run-Token':'run-capability'})
@@ -56,6 +56,19 @@ async def test_proxy_is_authenticated_and_preserves_routes_and_payload(gateway):
         assert len(calls)==count
     assert proxy.environment['GITHUB_PERSONAL_ACCESS_TOKEN']==proxy.token
     assert 'run-capability' not in repr(proxy.environment)
+
+
+@pytest.mark.asyncio
+async def test_github_proxy_forwards_request_above_former_64mb_budget(gateway):
+    import hashlib
+    proxy,calls=gateway
+    body=b'x'*(64*1024*1024+1)
+    async with httpx.AsyncClient(trust_env=False,proxy=proxy.proxy_url,timeout=30) as client:
+        result=await client.post('http://'+HOST+'/api/uploads/repos/a/b/releases/1/assets',content=body,
+                                headers={'Authorization':'Bearer '+proxy.token})
+        assert result.status_code==200
+    assert len(calls[-1]['body'])==len(body)
+    assert hashlib.sha256(calls[-1]['body']).digest()==hashlib.sha256(body).digest()
 
 
 @pytest.mark.asyncio

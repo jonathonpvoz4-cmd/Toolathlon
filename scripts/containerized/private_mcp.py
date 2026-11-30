@@ -45,7 +45,7 @@ def references_private_file(value, workspace: Path) -> bool:
 
 
 def tool_app(manager, names, workspace, *, credentials=()):
-    app = web.Application(client_max_size=4 * 1024 * 1024)
+    app = web.Application(client_max_size=0)
     tools = {}
     locks = {name: asyncio.Lock() for name in names}
 

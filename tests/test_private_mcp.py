@@ -37,6 +37,13 @@ async def test_account_broker_limits_tools_and_preserves_business_calls(tmp_path
         assert (await result.json())['content'][0]['text'] == 'ok'
         backend.call_tool.assert_awaited_once_with('query', args)
 
+        # The private bridge must preserve native STDIO's large tool arguments.
+        large_args = {'text': 'x' * (5 * 1024 * 1024)}
+        result = await model.post('/google-cloud/call', json={'name': 'query', 'arguments': large_args})
+        assert result.status == 200
+        assert (await result.json())['content'][0]['text'] == 'ok'
+        backend.call_tool.assert_awaited_with('query', large_args)
+
 
 @pytest.mark.asyncio
 async def test_account_tool_client_uses_unix_socket(tmp_path, monkeypatch):

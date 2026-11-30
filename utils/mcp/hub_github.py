@@ -34,7 +34,7 @@ class GithubAPIProxy:
 
     async def start(self):
         self.http = httpx.AsyncClient(timeout=hub_http_timeout(), trust_env=False, follow_redirects=False)
-        app = web.Application(client_max_size=64*1024*1024)
+        app = web.Application(client_max_size=0)
         app.router.add_route('*', '/{path:.*}', self.handle)
         self.runner = web.AppRunner(app, access_log=None)
         try:
