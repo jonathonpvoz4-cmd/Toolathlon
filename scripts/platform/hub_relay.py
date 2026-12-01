@@ -22,29 +22,35 @@ _PHASES = {'prepare', 'tool', 'agent', 'evaluate'}
 _TASK = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 _NAME = r'[A-Za-z0-9_-]+'
 _SERVER = r'[A-Za-z0-9_.-]+'
-_REQUEST_HEADERS = {
-    'accept', 'accept-encoding', 'content-type', 'range', 'last-event-id',
-    'mcp-session-id', 'mcp-protocol-version', 'if-match', 'if-none-match',
-    'if-modified-since', 'if-unmodified-since', 'x-github-api-version',
-    'git-protocol', 'notion-version', 'x-mcphub-upstream-timeout-ms',
-    'x-mcphub-forward-authorization', 'x-mcphub-asset-url',
-    'grpc-encoding', 'grpc-accept-encoding', 'grpc-timeout', 'x-goog-request-params',
-    'x-mcphub-preparation-id', 'x-mcphub-github-lease',
+_RESERVED_REQUEST_HEADERS = {
+    'host', 'x-mcphub-run-token',
+    'x-mcphub-task-id', 'x-mcphub-stage', 'x-mcphub-target',
 }
 _HOP_BY_HOP_HEADERS = {
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection',
 }
-_PRIVATE_RESPONSE_HEADERS = {
-    'set-cookie', 'cookie', 'authorization', 'x-api-key', 'api-key', 'apikey',
+_CREDENTIAL_HEADERS = {
+    'cookie', 'authorization', 'x-api-key', 'api-key', 'apikey',
     'x-auth-token', 'x-access-token', 'access-token', 'x-refresh-token', 'x-session-token',
 }
 
 
+def _connection_headers(headers):
+    return _HOP_BY_HOP_HEADERS | {
+        part.strip().lower() for name, value in headers.items()
+        if name.lower() == 'connection' for part in value.split(',')
+    }
+
+
+def _request_headers(headers):
+    blocked = _connection_headers(headers) | _RESERVED_REQUEST_HEADERS | _CREDENTIAL_HEADERS
+    return CIMultiDict((name, value) for name, value in headers.items()
+                       if name.lower() not in blocked)
+
+
 def _response_headers(headers, credentials):
-    blocked = _HOP_BY_HOP_HEADERS | _PRIVATE_RESPONSE_HEADERS
-    blocked = blocked | {part.strip().lower() for name, value in headers.items()
-                         if name.lower() == 'connection' for part in value.split(',')}
+    blocked = _connection_headers(headers) | _CREDENTIAL_HEADERS | {'set-cookie'}
     return CIMultiDict((name, value) for name, value in headers.items()
                        if name.lower() not in blocked
                        and not name.lower().startswith('x-mcphub-')
@@ -93,8 +99,7 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
             raise web.HTTPBadRequest()
 
         method = request.method
-        headers = {name.lower(): value for name, value in request.headers.items()
-                   if name.lower() in _REQUEST_HEADERS}
+        headers = _request_headers(request.headers)
         headers.update({'Authorization': 'Bearer ' + hub.key,
                         'X-MCPHub-Run-Token': hub.run_token,
                         'X-MCPHub-Task-Id': task,
@@ -103,7 +108,11 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
         if request.rel_url.raw_query_string:
             url += '?' + request.rel_url.raw_query_string
         body = request.content if request.can_read_body else None
-        if request.content_length is not None and 'Content-Encoding' not in request.headers:
+        if request.headers.get('Content-Encoding', '').lower() in {'gzip', 'deflate', 'br'}:
+            # aiohttp decodes these single encodings, but leaves stacked/unknown encodings intact.
+            headers.popall('Content-Encoding', None)
+            headers.popall('Content-Length', None)
+        elif request.content_length is not None:
             headers['content-length'] = str(request.content_length)
         registration = method == 'POST' and path == '/api/task-connections'
         connection = re.fullmatch(rf'/api/task-connections/({_NAME})', path)

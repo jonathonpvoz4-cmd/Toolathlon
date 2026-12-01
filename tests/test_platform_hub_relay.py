@@ -14,6 +14,55 @@ from scripts.platform.hub_relay import HubSettings, hub_capability, install_hub_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('encoding', ['gzip', 'deflate', 'gzip, gzip', 'custom'])
+@pytest.mark.parametrize('chunked', [False, True])
+async def test_compressed_post_forwards_matching_headers_and_body(chunked, encoding):
+    import gzip
+    import zlib
+    payload = b'{"message": "compressed request"}'
+    encoded = {
+        'gzip': gzip.compress(payload), 'deflate': zlib.compress(payload),
+        'gzip, gzip': gzip.compress(gzip.compress(payload)), 'custom': payload,
+    }[encoding]
+    decoded = encoding in {'gzip', 'deflate'}
+
+    async def handler(request):
+        if decoded:
+            assert 'Content-Encoding' not in request.headers
+        else:
+            assert request.headers['Content-Encoding'] == encoding
+        expected = payload if decoded else encoded
+        assert request.content_length in (None, len(expected))
+        received = await request.read()
+        assert received == expected
+        if encoding == 'gzip, gzip':
+            assert gzip.decompress(gzip.decompress(received)) == payload
+        return web.Response(text='ok')
+
+    async def chunks():
+        yield encoded[:10]
+        yield encoded[10:]
+
+    hub = web.Application()
+    hub.router.add_post('/api/workspace-runs/runner/http/huggingface/api/upload', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            async with client.post('/hub/api/workspace-runs/runner/http/huggingface/api/upload',
+                    headers={'Authorization': 'Bearer ' + hub_capability(
+                        'runner-secret', 'tool', 'finalpool/huggingface-upload'),
+                        'Content-Encoding': encoding, 'Content-Type': 'application/json'},
+                    data=chunks() if chunked else encoded) as response:
+                assert response.status == 200
+                assert await response.text() == 'ok'
+
+
+@pytest.mark.asyncio
 async def test_preparation_slot_is_available_only_to_trusted_preprocessing():
     observed = []
     async def handler(request):
@@ -141,6 +190,17 @@ async def test_business_headers_and_compressed_bytes_pass_through_without_privat
 
     async def handler(request):
         assert request.headers['Authorization'] == 'Bearer hub-secret'
+        assert request.headers['X-MCPHub-Run-Token'] == 'run-secret'
+        assert request.headers['X-MCPHub-Task-Id'] == 'finalpool/huggingface-upload'
+        assert request.headers['X-MCPHub-Stage'] == 'evaluate'
+        assert request.headers['X-SDK-New-Option'] == 'new-value'
+        assert request.headers['User-Agent'] == 'fixture-sdk'
+        assert request.headers.getall('X-SDK-Tag') == ['first', 'second']
+        for name in ['X-API-Key', 'X-MCPHub-Target', 'X-Hop-Request', 'Cookie',
+                     'X-Auth-Token', 'API-Key', 'ApiKey', 'X-Access-Token',
+                     'Access-Token', 'X-Refresh-Token', 'X-Session-Token']:
+            assert name not in request.headers
+        assert request.headers['Host'] != 'client.invalid'
         headers = CIMultiDict([
             ('Content-Encoding', 'gzip'), ('X-New-SDK-Metadata', 'fixture-value'),
             ('Link', '</first>; rel="first"'), ('Link', '</last>; rel="last"'),
@@ -162,8 +222,20 @@ async def test_business_headers_and_compressed_bytes_pass_through_without_privat
         ), 'runner-secret', None)
         async with TestClient(TestServer(app)) as client:
             async with client.get('/hub/api/workspace-runs/runner/http/huggingface/api/file',
-                    auto_decompress=False, headers={'Authorization': 'Bearer ' + hub_capability(
-                        'runner-secret', 'evaluate', 'finalpool/huggingface-upload')}) as response:
+                    auto_decompress=False, headers=CIMultiDict([
+                        ('Authorization', 'Bearer ' + hub_capability(
+                            'runner-secret', 'evaluate', 'finalpool/huggingface-upload')),
+                        ('X-API-Key', 'client-capability'), ('Host', 'client.invalid'),
+                        ('X-MCPHub-Run-Token', 'spoofed'), ('X-MCPHub-Task-Id', 'spoofed'),
+                        ('X-MCPHub-Stage', 'agent'), ('X-MCPHub-Target', 'account-b'),
+                        ('X-SDK-New-Option', 'new-value'), ('User-Agent', 'fixture-sdk'),
+                        ('X-SDK-Tag', 'first'), ('X-SDK-Tag', 'second'),
+                        ('Cookie', 'session=private'), ('X-Auth-Token', 'private'),
+                        ('API-Key', 'private'), ('ApiKey', 'private'),
+                        ('X-Access-Token', 'private'), ('Access-Token', 'private'),
+                        ('X-Refresh-Token', 'private'), ('X-Session-Token', 'private'),
+                        ('Connection', 'keep-alive, X-Hop-Request'), ('X-Hop-Request', 'local'),
+                    ])) as response:
                 assert response.status == 200
                 assert await response.read() == payload
                 assert response.headers['Content-Length'] == str(len(payload))
