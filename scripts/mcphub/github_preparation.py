@@ -45,7 +45,7 @@ def stop_initializer(runtime, container):
 def run(command, task_dir, container, runtime):
     if os.getenv('MCP_TOOL_TRANSPORT', 'direct') != 'hub' or not needs_github(Path(task_dir)):
         return subprocess.call(command)
-    from utils.mcp.workspace_credentials import WorkspaceClient
+    from utils.mcp.workspace_credentials import WorkspaceClient, write_private
     client = WorkspaceClient.from_env()
     url = f'{client.root}{client.path}/preparations/github'
     headers = {'Authorization': 'Bearer ' + client.key, 'X-MCPHub-Run-Token': client.token,
@@ -67,6 +67,15 @@ def run(command, task_dir, container, runtime):
         stopped = True
         raise InterruptedError('GitHub preprocessing cancelled')
 
+    def limited():
+        state_path = os.getenv('TOOLATHLON_GITHUB_PREPROCESS_STATE')
+        if state_path and os.getenv('MCPHUB_GITHUB_LEASE'):
+            path = Path(state_path)
+            state = json.loads(path.read_text())
+            state['retryable'] = True
+            write_private(path, json.dumps(state))
+        return 75
+
     def call(method):
         return requests.request(method, url, headers=headers, timeout=(10, 20), allow_redirects=False)
 
@@ -83,12 +92,15 @@ def run(command, task_dir, container, runtime):
                 print('[github-preparation] acquired account slot', flush=True)
                 break
             if response.status_code == 429:
+                if os.getenv('TOOLATHLON_GITHUB_PREPROCESS_STATE') and os.getenv('MCPHUB_GITHUB_LEASE'):
+                    print('[github-preparation] assigned account cooling down; preprocessing deferred', flush=True)
+                    return limited()
                 retry_after = response.headers.get('Retry-After', '')
                 delay = max(1, int(retry_after)) if retry_after.isascii() and retry_after.isdigit() else 5
                 if delay >= deadline - time.monotonic():
                     print('[github-preparation] account cooldown exceeds remaining 600s admission budget; '
                           'preprocessing deferred', flush=True)
-                    return 75
+                    return limited()
                 print(f'[github-preparation] account cooling down; waiting {delay}s before requesting slot', flush=True)
                 time.sleep(delay)
                 continue
@@ -113,8 +125,8 @@ def run(command, task_dir, container, runtime):
             print('[github-preparation] Docker client exited without a confirmed initializer result', flush=True)
             return client_result or 1
         if result and call('POST').status_code == 429:
-            print('[github-preparation] rate limited during initialization; defer remaining retries', flush=True)
-            return 75
+            print('[github-preparation] rate limited during initialization; preprocessing deferred', flush=True)
+            return limited()
         return result
     except InterruptedError:
         return 130

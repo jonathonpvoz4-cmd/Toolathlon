@@ -109,9 +109,14 @@ def test_cancel_during_cooldown_does_not_start_initializer(task, monkeypatch):
     assert methods == ['POST', 'DELETE']
 
 
-def test_limited_initialization_defers_internal_retry(task, monkeypatch):
-    monkeypatch.setattr(preparation, 'completion_record', lambda *args: 1)
-    responses = iter([200, 429, 200]); methods = []
+@pytest.mark.parametrize('limited', [True, False])
+def test_only_confirmed_limits_mark_account_rotation(task, tmp_path, monkeypatch, limited):
+    state = tmp_path/'retry-state.json'
+    state.write_text('{}')
+    monkeypatch.setenv('TOOLATHLON_GITHUB_PREPROCESS_STATE', str(state))
+    monkeypatch.setenv('MCPHUB_GITHUB_LEASE', 'fixture')
+    monkeypatch.setattr(preparation, 'completion_record', lambda *args: 75)
+    responses = iter([200, 429 if limited else 200, 200]); methods = []
     monkeypatch.setattr(preparation.requests, 'request', lambda method, *a, **kw: methods.append(method) or Response(next(responses)))
     class Child:
         def wait(self): return 1
@@ -119,6 +124,22 @@ def test_limited_initialization_defers_internal_retry(task, monkeypatch):
     monkeypatch.setattr(preparation.subprocess, 'Popen', lambda command: Child())
     assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == 75
     assert methods == ['POST', 'POST', 'DELETE']
+    assert (json.loads(state.read_text()).get('retryable') is True) is limited
+
+
+def test_pooled_account_cooldown_rotates_without_waiting(task, tmp_path, monkeypatch):
+    state = tmp_path/'retry-state.json'
+    state.write_text('{}')
+    monkeypatch.setenv('TOOLATHLON_GITHUB_PREPROCESS_STATE', str(state))
+    monkeypatch.setenv('MCPHUB_GITHUB_LEASE', 'fixture')
+    methods = []
+    monkeypatch.setattr(preparation.requests, 'request',
+                        lambda method, *a, **kw: methods.append(method) or Response(429 if method == 'POST' else 200))
+    monkeypatch.setattr(preparation.subprocess, 'Popen', lambda *_: pytest.fail('must not start preprocessing'))
+    monkeypatch.setattr(preparation.time, 'sleep', lambda _: pytest.fail('must rotate without waiting'))
+    assert preparation.run(['docker', 'exec', 'container', 'preprocess'], task, 'container', 'docker') == 75
+    assert json.loads(state.read_text())['retryable'] is True
+    assert methods == ['POST', 'DELETE']
 
 
 @pytest.mark.parametrize('kill_fails', [False, True])
