@@ -16,7 +16,7 @@ from utils.mcp.run_config import run_config_file
 from utils.mcp.workspace_credentials import CredentialError, WorkspaceClient, write_private
 
 
-def acquire(task_dir: Path, receipt: Path, *, wait_seconds=None):
+def acquire(task_dir: Path, receipt: Path, *, wait_seconds=None, excluded_accounts=(), wait_available=True):
     if os.getenv('MCP_TOOL_TRANSPORT', 'direct') != 'hub':
         return
     config = json.loads((task_dir/'task_config.json').read_text())
@@ -44,6 +44,7 @@ def acquire(task_dir: Path, receipt: Path, *, wait_seconds=None):
     write_private(receipt, json.dumps({'holder': holder}))
     deadline = time.monotonic() + wait_seconds
     next_notice = 0
+    rejected = set()
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -53,11 +54,28 @@ def acquire(task_dir: Path, receipt: Path, *, wait_seconds=None):
             data = response.json()['data']
             if data.get('enabled') is not True:
                 raise RuntimeError('GitHub pool snapshot mismatch')
+            if data['id'] in excluded_accounts:
+                release(receipt)
+                if data['id'] in rejected:
+                    return False
+                rejected.add(data['id'])
+                holder = uuid.uuid4().hex
+                write_private(receipt, json.dumps({'holder': holder}))
+                continue
+            state_path = os.getenv('TOOLATHLON_GITHUB_PREPROCESS_STATE')
+            if state_path:
+                state_file = Path(state_path)
+                state = json.loads(state_file.read_text())
+                state['account'] = data['id']
+                write_private(state_file, json.dumps(state))
             print(f"[github-pool] assigned {data['login']} (id={data['id']}, revision={data.get('revision', 'unknown')}); "
                   "fixed until task cleanup", flush=True)
-            return
+            return True
         if response.status_code != 409:
             raise RuntimeError(f'GitHub task account admission failed (HTTP {response.status_code})')
+        if not wait_available:
+            release(receipt)
+            return False
         if time.monotonic() >= next_notice:
             print('[github-pool] waiting for an available GitHub account', flush=True)
             next_notice = time.monotonic() + 30
@@ -92,7 +110,14 @@ def main():
     if args.operation == 'acquire':
         if args.task_dir is None:
             parser.error('--task-dir is required')
-        acquire(args.task_dir, args.receipt, wait_seconds=args.wait_seconds)
+        state_path = os.getenv('TOOLATHLON_GITHUB_PREPROCESS_STATE')
+        state = json.loads(Path(state_path).read_text()) if state_path else {}
+        acquired = acquire(args.task_dir, args.receipt, wait_seconds=args.wait_seconds,
+                           excluded_accounts=state.get('excluded', []),
+                           wait_available=state.get('attempt', 1) == 1)
+        if acquired is False:
+            print('[github-pool] no untried account available; deferring preprocessing', flush=True)
+            raise SystemExit(75)
     else:
         release(args.receipt)
 

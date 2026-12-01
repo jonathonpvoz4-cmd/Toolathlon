@@ -2,6 +2,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import time
+import signal
 
 import pytest
 from scripts.mcphub import github_pool as pool
@@ -110,6 +113,88 @@ def test_release_failure_keeps_receipt(task, tmp_path, monkeypatch):
     assert receipt.exists()
 
 
+def test_rotation_skips_previous_accounts_with_fresh_lease_generations(task, tmp_path, monkeypatch):
+    calls = []
+    def request(client, method, holder, **kwargs):
+        calls.append((method, holder))
+        posts = sum(m == 'POST' for m, _ in calls)
+        return Response(data={'enabled': True, 'id': 'old' if posts == 1 else 'new', 'login': 'fixture'})
+    monkeypatch.setattr(pool, 'request', request)
+    receipt = tmp_path/'receipt'
+    assert pool.acquire(task, receipt, excluded_accounts=['old'], wait_available=False)
+    assert [method for method, _ in calls] == ['POST', 'DELETE', 'POST']
+    assert calls[0][1] == calls[1][1] != calls[2][1]
+
+
+@pytest.mark.parametrize('occupied', [True, False])
+def test_rotation_stops_without_waiting_when_no_untried_account_available(task, tmp_path, monkeypatch, occupied):
+    calls = []
+    def request(client, method, holder, **kwargs):
+        calls.append(method)
+        return Response(409 if occupied and method == 'POST' else 200)
+    monkeypatch.setattr(pool, 'request', request)
+    monkeypatch.setattr(pool.time, 'sleep', lambda _: pytest.fail('rotation must not wait'))
+    receipt = tmp_path/'receipt'
+    assert pool.acquire(task, receipt, excluded_accounts=['123'], wait_available=False) is False
+    assert not receipt.exists()
+    assert calls == (['POST', 'DELETE'] if occupied else ['POST', 'DELETE', 'POST', 'DELETE'])
+
+
+@pytest.mark.parametrize('codes,marked,expected', [
+    ([75, 75, 0], True, 0), ([75, 75, 75], True, 75),
+    ([75, 1], True, 1), ([75], False, 75), ([0], False, 0),
+])
+def test_retry_controller_with_real_child_processes(tmp_path, codes, marked, expected):
+    fixture = tmp_path/'child.py'
+    events = tmp_path/'events.jsonl'
+    fixture.write_text('''import json, os, sys
+from pathlib import Path
+p = Path(os.environ['TOOLATHLON_GITHUB_PREPROCESS_STATE'])
+s = json.loads(p.read_text())
+with open(sys.argv[1], 'a') as f: f.write(json.dumps(s) + '\\n')
+s.update(account=str(s['attempt']), retryable=sys.argv[2] == 'True')
+p.write_text(json.dumps(s))
+raise SystemExit(json.loads(sys.argv[3])[s['attempt']-1])
+''')
+    result = subprocess.run([sys.executable, '-c',
+        'import sys; from scripts.mcphub.github_preprocess_retry import run; '
+        'raise SystemExit(run(sys.argv[1:]))', sys.executable, str(fixture), str(events), str(marked), json.dumps(codes)],
+        capture_output=True, text=True, timeout=15)
+    rows = [json.loads(s) for s in events.read_text().splitlines()]
+    assert result.returncode == expected
+    assert len(rows) == len(codes)
+    assert [row['excluded'] for row in rows] == [[str(i) for i in range(1, n)] for n in range(1, len(codes)+1)]
+
+
+def test_retry_controller_cancellation_waits_for_child_cleanup(tmp_path):
+    fixture = tmp_path/'child.py'
+    ready, cleaned = tmp_path/'ready', tmp_path/'cleaned'
+    fixture.write_text('''import signal, sys, time
+from pathlib import Path
+def stop(*_):
+    Path(sys.argv[2]).write_text('cleaned')
+    raise SystemExit(75)
+signal.signal(signal.SIGTERM, stop)
+Path(sys.argv[1]).touch()
+while True: time.sleep(.01)
+''')
+    process = subprocess.Popen([sys.executable, '-c',
+        'import sys; from scripts.mcphub.github_preprocess_retry import run; '
+        'raise SystemExit(run(sys.argv[1:]))', sys.executable, str(fixture), str(ready), str(cleaned)])
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert ready.exists()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 143
+        assert cleaned.read_text() == 'cleaned'
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
 @pytest.mark.parametrize('mode,enabled', [('direct', True), ('hub', False)])
 def test_unconfigured_or_direct_runs_keep_original_account(task, tmp_path, monkeypatch, mode, enabled):
     config = tmp_path/'disabled.json'
@@ -131,7 +216,8 @@ def test_pool_snapshot_never_exports_pool_or_original_github_token(tmp_path):
 
 
 @pytest.mark.parametrize('stop_confirmed', [True, False, 'docker_disconnected'])
-def test_shell_releases_only_after_container_removal(tmp_path, stop_confirmed):
+@pytest.mark.parametrize('exit_code', [0, 75])
+def test_shell_releases_only_after_container_removal(tmp_path, stop_confirmed, exit_code):
     script = Path('scripts/run_single_containerized.sh').read_text()
     cleanup = script[script.index('cleanup() {'):script.index('trap cleanup EXIT')]
     receipt = tmp_path/'receipt'
@@ -148,13 +234,13 @@ def test_shell_releases_only_after_container_removal(tmp_path, stop_confirmed):
     python.write_text('#!/bin/bash\nif [[ "$MCPHUB_TOKEN" != trusted-token ]]; then exit 2; fi\necho release >> "$EVENTS"\n')
     python.chmod(0o755)
     env = {**os.environ, 'EVENTS': str(events)}
-    command = cleanup + f'\nCONTAINER_RUNTIME="{fake_runtime}"\nCONTAINER_NAME=task\nSETUP_CONTAINER_NAME=\nGITHUB_POOL_HUB_URL=http://hub\nGITHUB_POOL_HUB_TOKEN=trusted-token\nGITHUB_POOL_RUN_TOKEN=trusted-run\nMCPHUB_TOKEN=agent-token\nGITHUB_POOL_RECEIPT="{receipt}"\ncleanup\n'
+    command = cleanup + f'\nCONTAINER_RUNTIME="{fake_runtime}"\nCONTAINER_NAME=task\nSETUP_CONTAINER_NAME=\nGITHUB_POOL_HUB_URL=http://hub\nGITHUB_POOL_HUB_TOKEN=trusted-token\nGITHUB_POOL_RUN_TOKEN=trusted-run\nMCPHUB_TOKEN=agent-token\nGITHUB_POOL_RECEIPT="{receipt}"\n(exit {exit_code})\ncleanup\n'
     result = subprocess.run(['bash', '-c', command], cwd=tmp_path, env=env, capture_output=True, text=True)
     lines = events.read_text().splitlines()
     assert ('release' in lines) is (stop_confirmed is True)
     if stop_confirmed is True:
         assert lines.index('rm task') < lines.index('release')
-        assert result.returncode == 0
+        assert result.returncode == exit_code
     else:
         assert result.returncode == 1
         assert 'retained' in result.stderr

@@ -9,6 +9,7 @@ import re
 from urllib.parse import unquote
 
 from aiohttp import ClientError, ClientSession, web
+from multidict import CIMultiDict
 from yarl import URL
 
 from scripts.platform.model_relay import task_token
@@ -22,7 +23,7 @@ _TASK = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 _NAME = r'[A-Za-z0-9_-]+'
 _SERVER = r'[A-Za-z0-9_.-]+'
 _REQUEST_HEADERS = {
-    'accept', 'content-type', 'range', 'last-event-id',
+    'accept', 'accept-encoding', 'content-type', 'range', 'last-event-id',
     'mcp-session-id', 'mcp-protocol-version', 'if-match', 'if-none-match',
     'if-modified-since', 'if-unmodified-since', 'x-github-api-version',
     'git-protocol', 'notion-version', 'x-mcphub-upstream-timeout-ms',
@@ -30,13 +31,24 @@ _REQUEST_HEADERS = {
     'grpc-encoding', 'grpc-accept-encoding', 'grpc-timeout', 'x-goog-request-params',
     'x-mcphub-preparation-id', 'x-mcphub-github-lease',
 }
-_RESPONSE_HEADERS = {
-    'content-type', 'content-disposition', 'content-range', 'location', 'retry-after',
-    'mcp-session-id', 'mcp-protocol-version', 'etag', 'last-modified', 'accept-ranges',
-    'grpc-status', 'grpc-message', 'grpc-status-details-bin', 'grpc-encoding',
-    'grpc-accept-encoding',
-    'x-error-code', 'x-error-message',
+_HOP_BY_HOP_HEADERS = {
+    'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+    'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection',
 }
+_PRIVATE_RESPONSE_HEADERS = {
+    'set-cookie', 'cookie', 'authorization', 'x-api-key', 'api-key', 'apikey',
+    'x-auth-token', 'x-access-token', 'access-token', 'x-refresh-token', 'x-session-token',
+}
+
+
+def _response_headers(headers, credentials):
+    blocked = _HOP_BY_HOP_HEADERS | _PRIVATE_RESPONSE_HEADERS
+    blocked = blocked | {part.strip().lower() for name, value in headers.items()
+                         if name.lower() == 'connection' for part in value.split(',')}
+    return CIMultiDict((name, value) for name, value in headers.items()
+                       if name.lower() not in blocked
+                       and not name.lower().startswith('x-mcphub-')
+                       and not any(secret and secret in value for secret in credentials))
 
 
 def hub_capability(secret: str, phase: str, task: str) -> str:
@@ -170,9 +182,10 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
         else:
             raise web.HTTPForbidden()
 
+        rewrite_json = bool(registration or runtime)
         try:
             upstream = await session.request(method, URL(url, encoded=True), data=body, headers=headers,
-                                             allow_redirects=False)
+                                             allow_redirects=False, auto_decompress=rewrite_json)
         except (ClientError, OSError):
             raise web.HTTPBadGateway() from None
         async with upstream:
@@ -209,11 +222,14 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
                     raise web.HTTPBadGateway() from None
             if connection and method == 'DELETE' and upstream.status < 400:
                 connections.pop(connection[1], None)
-            response = web.StreamResponse(
-                status=upstream.status,
-                headers={name: value for name, value in upstream.headers.items()
-                         if name.lower() in _RESPONSE_HEADERS},
-            )
+            response_headers = _response_headers(upstream.headers, (
+                hub.key, hub.run_token, headers.get('Authorization', '').removeprefix('Bearer '),
+            ))
+            # JSON rewrite endpoints retain decoding, including their error responses.
+            if rewrite_json and upstream.headers.get('Content-Encoding'):
+                response_headers.popall('Content-Encoding', None)
+                response_headers.popall('Content-Length', None)
+            response = web.StreamResponse(status=upstream.status, headers=response_headers)
             await response.prepare(request)
             async for chunk in upstream.content.iter_any():
                 await response.write(chunk)

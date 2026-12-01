@@ -76,6 +76,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"
 
+if [ "${MCP_TOOL_TRANSPORT:-direct}" = "hub" ] && [ -z "${TOOLATHLON_GITHUB_PREPROCESS_STATE:-}" ]; then
+    exec .venv/bin/python -m scripts.mcphub.github_preprocess_retry "$SCRIPT_DIR/run_single_containerized.sh" "$@"
+fi
+
 echo "Project root: $PROJECT_ROOT"
 echo "Task directory: $task_dir_arg"
 echo "Runmode: $runmode"

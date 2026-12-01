@@ -1,11 +1,13 @@
 import asyncio
 import json
+from pathlib import Path
 import sys
 import types
 
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
+from multidict import CIMultiDict
 from yarl import URL
 
 from scripts.platform.hub_relay import HubSettings, hub_capability, install_hub_routes
@@ -80,6 +82,135 @@ async def test_huggingface_delete_retains_sdk_error_classification(status, error
             assert type(caught.value) is getattr(errors, exception)
             assert caught.value.response.status_code == status
             assert caught.value.response.json() == {'error': 'fixture upstream error'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['plain', 'redirect', 'compressed'])
+async def test_huggingface_sdk_download_preserves_file_metadata(tmp_path, mode):
+    import gzip
+    huggingface = pytest.importorskip('huggingface_hub')
+    payload = b'fixture model contents\n'
+    observed = []
+    asset_url = None
+
+    async def handler(request):
+        observed.append((request.method, request.path))
+        assert request.headers['Authorization'] == 'Bearer hub-secret'
+        headers = {'X-Repo-Commit': 'a' * 40, 'ETag': '"' + 'b' * 40 + '"',
+                   'Content-Type': 'application/octet-stream'}
+        if request.method == 'HEAD':
+            assert request.headers['Accept-Encoding'] == 'identity'
+            if mode == 'redirect':
+                return web.Response(status=302, headers={
+                    **headers, 'Location': asset_url, 'X-Linked-ETag': '"' + 'c' * 64 + '"',
+                    'X-Linked-Size': str(len(payload)),
+                })
+        if request.method == 'GET' and mode == 'compressed':
+            return web.Response(body=gzip.compress(payload),
+                                headers={**headers, 'Content-Encoding': 'gzip'})
+        return web.Response(body=payload, headers=headers)
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            prefix = '/hub/api/workspace-runs/runner/http/huggingface'
+            asset_url = str(client.make_url(prefix + '/assets/file'))
+            path = await asyncio.to_thread(
+                huggingface.hf_hub_download, repo_id='fixture/model', filename='README.md',
+                endpoint=str(client.make_url(prefix + '/api')),
+                token=hub_capability('runner-secret', 'evaluate', 'finalpool/huggingface-upload'),
+                local_dir=tmp_path / 'download', cache_dir=tmp_path / 'cache',
+            )
+            assert Path(path).read_bytes() == payload
+            assert observed[0][0] == 'HEAD'
+            assert observed[-1] == ('GET', (prefix + '/assets/file' if mode == 'redirect'
+                                           else prefix + '/api/fixture/model/resolve/main/README.md').removeprefix('/hub'))
+
+
+@pytest.mark.asyncio
+async def test_business_headers_and_compressed_bytes_pass_through_without_private_headers():
+    import gzip
+    payload = gzip.compress(b'fixture content')
+
+    async def handler(request):
+        assert request.headers['Authorization'] == 'Bearer hub-secret'
+        headers = CIMultiDict([
+            ('Content-Encoding', 'gzip'), ('X-New-SDK-Metadata', 'fixture-value'),
+            ('Link', '</first>; rel="first"'), ('Link', '</last>; rel="last"'),
+            ('Connection', 'keep-alive, X-Hop-Only'), ('X-Hop-Only', 'connection-local'),
+            ('Set-Cookie', 'session=private'), ('Set-Cookie', 'another=private'),
+            ('Authorization', 'Bearer private-upstream'), ('X-API-Key', 'private-upstream'),
+            ('X-MCPHub-Run-Token', 'private-capability'), ('X-Debug', 'echo hub-secret'),
+        ])
+        return web.Response(body=payload, headers=headers)
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            async with client.get('/hub/api/workspace-runs/runner/http/huggingface/api/file',
+                    auto_decompress=False, headers={'Authorization': 'Bearer ' + hub_capability(
+                        'runner-secret', 'evaluate', 'finalpool/huggingface-upload')}) as response:
+                assert response.status == 200
+                assert await response.read() == payload
+                assert response.headers['Content-Length'] == str(len(payload))
+                assert response.headers['Content-Encoding'] == 'gzip'
+                assert response.headers['X-New-SDK-Metadata'] == 'fixture-value'
+                assert response.headers.getall('Link') == ['</first>; rel="first"', '</last>; rel="last"']
+                for name in ['Set-Cookie', 'Authorization', 'X-API-Key', 'X-MCPHub-Run-Token', 'X-Debug', 'X-Hop-Only']:
+                    assert name not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [200, 429])
+async def test_rewritten_registration_still_handles_compressed_json(status):
+    import gzip
+    payload = {'success': status == 200, 'data': {
+        'id': 'connection', 'token': 'upstream-connection-secret',
+        'path': '/gateway/v1/tasks/connection', 'expiresAt': 123,
+    }} if status == 200 else {'error': 'fixture rate limit'}
+
+    async def handler(request):
+        return web.Response(body=gzip.compress(json.dumps(payload).encode()), status=status,
+                            headers={'Content-Encoding': 'gzip', 'Content-Type': 'application/json'})
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        async def check_owner(*_): return True
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', check_owner)
+        async with TestClient(TestServer(app)) as client:
+            token = hub_capability('runner-secret', 'tool', 'finalpool/task')
+            async with client.post('/hub/api/task-connections',
+                    headers={'Authorization': 'Bearer ' + token}, json={
+                        'server': 'github', 'taskId': 'a' * 32, 'token': 'b' * 64,
+                        'url': 'http://callback.local:32819/callbacks/' + 'a' * 12 + '/12345/bridge/' + 'b' * 32,
+                    }) as response:
+                assert response.status == status
+                result = await response.json()
+                assert 'Content-Encoding' not in response.headers
+                if status == 200:
+                    assert result['data']['token'] == token
+                else:
+                    assert result == payload
 
 
 @pytest.mark.asyncio
