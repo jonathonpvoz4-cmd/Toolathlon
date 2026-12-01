@@ -22,7 +22,7 @@ _TASK = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 _NAME = r'[A-Za-z0-9_-]+'
 _SERVER = r'[A-Za-z0-9_.-]+'
 _REQUEST_HEADERS = {
-    'accept', 'content-type', 'range', 'last-event-id',
+    'accept', 'accept-encoding', 'content-type', 'range', 'last-event-id',
     'mcp-session-id', 'mcp-protocol-version', 'if-match', 'if-none-match',
     'if-modified-since', 'if-unmodified-since', 'x-github-api-version',
     'git-protocol', 'notion-version', 'x-mcphub-upstream-timeout-ms',
@@ -36,6 +36,7 @@ _RESPONSE_HEADERS = {
     'grpc-status', 'grpc-message', 'grpc-status-details-bin', 'grpc-encoding',
     'grpc-accept-encoding',
     'x-error-code', 'x-error-message',
+    'x-repo-commit', 'x-linked-etag', 'x-linked-size',
 }
 
 
@@ -212,7 +213,8 @@ def install_hub_routes(app: web.Application, session: ClientSession, hub: HubSet
             response = web.StreamResponse(
                 status=upstream.status,
                 headers={name: value for name, value in upstream.headers.items()
-                         if name.lower() in _RESPONSE_HEADERS},
+                         if name.lower() in _RESPONSE_HEADERS
+                         or (method == 'HEAD' and name.lower() == 'content-length')},
             )
             await response.prepare(request)
             async for chunk in upstream.content.iter_any():

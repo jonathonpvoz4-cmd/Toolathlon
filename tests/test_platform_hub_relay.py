@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 import sys
 import types
 
@@ -80,6 +81,56 @@ async def test_huggingface_delete_retains_sdk_error_classification(status, error
             assert type(caught.value) is getattr(errors, exception)
             assert caught.value.response.status_code == status
             assert caught.value.response.json() == {'error': 'fixture upstream error'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['plain', 'redirect', 'compressed'])
+async def test_huggingface_sdk_download_preserves_file_metadata(tmp_path, mode):
+    import gzip
+    huggingface = pytest.importorskip('huggingface_hub')
+    payload = b'fixture model contents\n'
+    observed = []
+    asset_url = None
+
+    async def handler(request):
+        observed.append((request.method, request.path))
+        assert request.headers['Authorization'] == 'Bearer hub-secret'
+        headers = {'X-Repo-Commit': 'a' * 40, 'ETag': '"' + 'b' * 40 + '"',
+                   'Content-Type': 'application/octet-stream'}
+        if request.method == 'HEAD':
+            assert request.headers['Accept-Encoding'] == 'identity'
+            if mode == 'redirect':
+                return web.Response(status=302, headers={
+                    **headers, 'Location': asset_url, 'X-Linked-ETag': '"' + 'c' * 64 + '"',
+                    'X-Linked-Size': str(len(payload)),
+                })
+        if request.method == 'GET' and mode == 'compressed':
+            return web.Response(body=gzip.compress(payload),
+                                headers={**headers, 'Content-Encoding': 'gzip'})
+        return web.Response(body=payload, headers=headers)
+
+    hub = web.Application()
+    hub.router.add_route('*', '/{path:.*}', handler)
+    async with TestServer(hub) as upstream, ClientSession() as session:
+        app = web.Application()
+        install_hub_routes(app, session, HubSettings(
+            root=str(upstream.make_url('/')).rstrip('/'), key='hub-secret',
+            run_id='runner', run_token='run-secret', catalog='toolathlon',
+            workspace='account-a', callback_url='http://callback.local:32819',
+        ), 'runner-secret', None)
+        async with TestClient(TestServer(app)) as client:
+            prefix = '/hub/api/workspace-runs/runner/http/huggingface'
+            asset_url = str(client.make_url(prefix + '/assets/file'))
+            path = await asyncio.to_thread(
+                huggingface.hf_hub_download, repo_id='fixture/model', filename='README.md',
+                endpoint=str(client.make_url(prefix + '/api')),
+                token=hub_capability('runner-secret', 'evaluate', 'finalpool/huggingface-upload'),
+                local_dir=tmp_path / 'download', cache_dir=tmp_path / 'cache',
+            )
+            assert Path(path).read_bytes() == payload
+            assert observed[0][0] == 'HEAD'
+            assert observed[-1] == ('GET', (prefix + '/assets/file' if mode == 'redirect'
+                                           else prefix + '/api/fixture/model/resolve/main/README.md').removeprefix('/hub'))
 
 
 @pytest.mark.asyncio
