@@ -60,6 +60,14 @@ class TaskEvaluator:
             print(output)
             print("== Evaluation STDERR ==")
             print(error)
+            if returncode == 75 and any(
+                line.startswith('EVALUATION_RETRYABLE_ERROR:') for line in error.splitlines()
+            ):
+                return {
+                    "pass": None,
+                    "failure": "evaluation_error",
+                    "details": error,
+                }
             if returncode != 0:
                 return {
                     "pass": False,

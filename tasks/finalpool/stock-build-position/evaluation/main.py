@@ -4,7 +4,8 @@ from pathlib import Path
 import pandas as pd
 from collections import defaultdict
 import yfinance as yf
-from concurrent.futures import ThreadPoolExecutor
+import sys
+import time
 import numpy as np
 
 from pprint import pprint
@@ -48,8 +49,11 @@ def stock_codes_match(expected_code, actual_code):
     actual_code = normalize_stock_code(actual_code)
     return actual_code in stock_code_aliases.get(expected_code, {expected_code})
 
-def get_stock_price_sync(ticker):
-    """Obtain stock price information simultaneously"""
+class StockPriceDatabaseLocked(RuntimeError):
+    pass
+
+
+def _get_stock_price_once(ticker):
     try:
         stock = yf.Ticker(ticker)
         hist = stock.history(period="1d")
@@ -76,19 +80,19 @@ def get_stock_price_sync(ticker):
             'error': str(e)
         }
 
+def get_stock_price_sync(ticker):
+    for attempt in range(4):
+        result = _get_stock_price_once(ticker)
+        if result['success'] or 'database is locked' not in result.get('error', '').lower():
+            return result
+        if attempt == 3:
+            raise StockPriceDatabaseLocked(f"{ticker}: {result['error']}")
+        print(f"Stock price cache locked for {ticker}; retry {attempt + 1}/3", flush=True)
+        time.sleep(attempt + 1)
+
+
 async def get_stock_prices_async(tickers):
-    """Obtain the price information of multiple stocks asynchronously"""
-    loop = asyncio.get_event_loop()
-    
-    # Use the thread pool to perform synchronized yfinance calls
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        tasks = [
-            loop.run_in_executor(executor, get_stock_price_sync, ticker)
-            for ticker in tickers
-        ]
-        results = await asyncio.gather(*tasks)
-    
-    return results
+    return [await asyncio.to_thread(get_stock_price_sync, ticker) for ticker in tickers]
 
 def check_stock_build_position(stocks, hkd_usd_rate, cny_usd_rate):
     """
@@ -295,7 +299,6 @@ async def main(args):
 
     print(f"Stock codes: {all_tickers}")
     
-    # Fetch all data concurrently using yfinance.
     results = await get_stock_prices_async(all_tickers)
     
     # Process stock price results.
@@ -357,7 +360,11 @@ if __name__=="__main__":
     parser.add_argument("--launch_time", required=False, help="Launch time")
     args = parser.parse_args()
 
-    res = asyncio.run(main(args))
+    try:
+        res = asyncio.run(main(args))
+    except StockPriceDatabaseLocked as error:
+        print(f"EVALUATION_RETRYABLE_ERROR: {error}", file=sys.stderr)
+        sys.exit(75)
     if res:
         print("Evaluation passed")
     else:
