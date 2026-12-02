@@ -59,6 +59,7 @@ _LICENSE_COPY = re.compile(
     r'(?<![\w.-])([\w.-]+)/([\w.-]*(?:annoy[-_]datasync|annoy[-_]pyedu[-_]rs)[\w.-]*)(?![\w.-])',
     re.I,
 )
+_LOCAL_PATH = re.compile(r'''(?<![\w:/])(?:file:///|/(?!/)|\.\.?/|~/)[^\s"'`<>\\;|&()]+''')
 license_task_targets: ContextVar[frozenset[str] | None] = ContextVar(
     'license_task_targets', default=None,
 )
@@ -91,6 +92,8 @@ def license_targets_from_bundle(bundle: dict) -> frozenset[str] | None:
 
 
 def _other_license_copy(text: str, targets: frozenset[str]) -> bool:
+    # A local clone path has no GitHub/Hugging Face owner identity.
+    text = _LOCAL_PATH.sub('', text)
     return any(
         match[1].casefold() not in {'repo', 'repos', 'datasets'}
         and match[0].casefold().removesuffix('.git') not in targets

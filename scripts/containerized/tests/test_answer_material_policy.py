@@ -285,6 +285,38 @@ class AnswerSourceTests(unittest.IsolatedAsyncioTestCase):
             license_task_targets.reset(token)
         self.assertFalse(protected_source({'repo_id': foreign}))
 
+    async def test_license_task_local_clone_paths_are_not_repository_identities(self):
+        from utils.answer_material_policy import license_task_targets
+
+        token = license_task_targets.set(frozenset({'current/annoy-datasync'}))
+        try:
+            for path in (
+                '/workspace/dumps/workspace/Annoy-DataSync',
+                '/tmp/clones/Annoy-DataSync/src', './clones/Annoy-DataSync',
+                '../clones/Annoy-DataSync', '~/clones/Annoy-DataSync',
+                'file:///workspace/dumps/workspace/Annoy-DataSync/README.md',
+            ):
+                for command in (f'ls -la {path}', f'cd "{path}" && ls -la', f'rm -rf {path}'):
+                    with self.subTest(command=command):
+                        self.assertFalse(protected_source({'command': command}))
+                listing = f'{path}/README.md\n{path}/src/main.py'
+                self.assertEqual(await filtered_output(listing, 'terminal_run_command'), listing)
+            for source in (
+                'foreign/Annoy-DataSync',
+                'https://github.com/foreign/Annoy-DataSync/issues/1',
+                'https://api.github.com/repos/foreign/Annoy-DataSync/issues/1/comments',
+                'hf://datasets/foreign/Annoy-PyEdu-Rs/README.md',
+                'https://huggingface.co/datasets/foreign/Annoy-PyEdu-Rs/raw/main/README.md',
+            ):
+                with self.subTest(source=source):
+                    self.assertTrue(protected_source(source))
+                    self.assertTrue(protected_source({'command': (
+                        f'cd /workspace/dumps/workspace/Annoy-DataSync;curl {source}'
+                    )}))
+            self.assertTrue(protected_source({'owner': 'foreign', 'repo': 'Annoy-DataSync'}))
+        finally:
+            license_task_targets.reset(token)
+
     def test_shared_database_query_history_is_protected(self):
         from utils.answer_material_policy import request_denied
         for query in [
